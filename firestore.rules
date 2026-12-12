@@ -1,0 +1,1789 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connectivity health check doc
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // --- Core Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email is string;
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function bootstrapPath() {
+      return /databases/$(database)/documents/systemConfig/bootstrap;
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function workspaceDocPath(tid) {
+      return /databases/$(database)/documents/workspaces/$(tid);
+    }
+
+    function workspaceMemberPath(tid, uid) {
+      return /databases/$(database)/documents/workspaces/$(tid)/members/$(uid);
+    }
+
+    function hasBootstrap() {
+      return exists(bootstrapPath());
+    }
+
+    function userExists() {
+      return isSignedIn() && exists(userDocPath(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(userDocPath(request.auth.uid)).data;
+    }
+
+    function isAuthIdentityValid() {
+      return userExists() && (
+        isVerifiedUser() ||
+        (('authMode' in userDoc()) && userDoc().authMode == 'direct_lookup')
+      );
+    }
+
+    function docTenant(data) {
+      return ('tenantId' in data) && data.tenantId is string && data.tenantId.size() > 0 && data.tenantId != 'default'
+        ? data.tenantId
+        : 'default';
+    }
+
+    function isActiveUser() {
+      return isAuthIdentityValid() && userDoc().status == 'active';
+    }
+
+    function userTenant() {
+      return isActiveUser() ? docTenant(userDoc()) : 'default';
+    }
+
+    function isDefaultTenant() {
+      return isActiveUser() && userTenant() == 'default';
+    }
+
+    function hasWorkspaceMember(tid) {
+      return isSignedIn() &&
+        exists(workspaceMemberPath(tid, request.auth.uid)) &&
+        get(workspaceMemberPath(tid, request.auth.uid)).data.status == 'active';
+    }
+
+    function workspaceIsActiveOrUnseeded(tid) {
+      return !exists(workspaceDocPath(tid)) || get(workspaceDocPath(tid)).data.status == 'active';
+    }
+
+    function isWorkspaceTenant(tid) {
+      return isValidId(tid) && tid != 'default' && isActiveUser() && (
+        userTenant() == tid ||
+        hasWorkspaceMember(tid)
+      ) && workspaceIsActiveOrUnseeded(tid);
+    }
+
+    function isWorkspaceOwner(tid) {
+      return isWorkspaceTenant(tid) && userDoc().role == 'Super Admin';
+    }
+
+    function isUnrestrictedSuperAdmin() {
+      return (isVerifiedUser() && hasBootstrap() && get(bootstrapPath()).data.superAdminUid == request.auth.uid) ||
+        (isActiveUser() && userDoc().role == 'Super Admin' && (
+          docTenant(userDoc()) == 'default' ||
+          !('restrictedToGrantedModules' in userDoc()) ||
+          userDoc().restrictedToGrantedModules != true
+        ));
+    }
+
+    function isSuperAdmin() {
+      return (isVerifiedUser() && hasBootstrap() && get(bootstrapPath()).data.superAdminUid == request.auth.uid) ||
+        (isActiveUser() && userDoc().role == 'Super Admin');
+    }
+
+    function isDefaultSuperAdmin() {
+      return isSuperAdmin() && (
+        (isVerifiedUser() && hasBootstrap() && get(bootstrapPath()).data.superAdminUid == request.auth.uid) ||
+        isDefaultTenant()
+      );
+    }
+
+    function isDefaultPengelola() {
+      return isDefaultTenant() && userDoc().role == 'Pengelola';
+    }
+
+    function hasPerm(mod, action) {
+      return isUnrestrictedSuperAdmin() || (
+        isActiveUser() &&
+        userDoc().permissions is map &&
+        mod in userDoc().permissions &&
+        userDoc().permissions[mod] is map &&
+        action in userDoc().permissions[mod] &&
+        userDoc().permissions[mod][action] == true
+      );
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isNum(val) {
+      return val is int || val is float;
+    }
+
+    function isOptNum(data, key) {
+      return !(key in data) || isNum(data[key]);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isOptTimestamp(data, key) {
+      return !(key in data) || data[key] is timestamp;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidBootstrap(data) {
+      return data.keys().hasAll(['superAdminUid', 'superAdminEmail', 'superAdminName', 'claimedAt']) &&
+        data.keys().hasOnly(['superAdminUid', 'superAdminEmail', 'superAdminName', 'claimedAt']) &&
+        isStr(data.superAdminUid, 1, 128) &&
+        isStr(data.superAdminEmail, 3, 200) &&
+        isStr(data.superAdminName, 1, 160) &&
+        data.claimedAt == request.time;
+    }
+
+    function isValidThemeColors(data) {
+      return !('themeColors' in data) || (
+        data.themeColors is map &&
+        data.themeColors.keys().hasAll(['primary', 'forest', 'gold']) &&
+        data.themeColors.keys().hasOnly(['preset', 'primary', 'forest', 'gold']) &&
+        isOptStr(data.themeColors, 'preset', 40) &&
+        data.themeColors.primary is string && data.themeColors.primary.matches('^#[0-9a-fA-F]{6}$') &&
+        data.themeColors.forest is string && data.themeColors.forest.matches('^#[0-9a-fA-F]{6}$') &&
+        data.themeColors.gold is string && data.themeColors.gold.matches('^#[0-9a-fA-F]{6}$')
+      );
+    }
+
+    function isValidUserDoc(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'permissions', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'themeMode', 'themeColors', 'role', 'status', 'tenantId', 'workspaceName', 'restrictedToGrantedModules', 'inviteId', 'authMode', 'claimedLookupId', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'lastLoginAt', 'createdAt', 'updatedAt']) &&
+        isStr(data.uid, 1, 128) &&
+        isStr(data.email, 3, 200) &&
+        isStr(data.displayName, 1, 160) &&
+        isOptStr(data, 'phoneNumber', 32) &&
+        isOptStr(data, 'normalizedPhone', 32) &&
+        isOptStr(data, 'partnerCode', 32) &&
+        isOptStr(data, 'photoURL', 65000) &&
+        (!('themeMode' in data) || data.themeMode in ['light', 'dark', 'system']) &&
+        isValidThemeColors(data) &&
+        data.role in ['Super Admin', 'Admin', 'Finance', 'Pengelola', 'Investor'] &&
+        data.status in ['active', 'inactive'] &&
+        isOptStr(data, 'tenantId', 128) &&
+        isOptStr(data, 'workspaceName', 160) &&
+        isOptBool(data, 'restrictedToGrantedModules') &&
+        isOptStr(data, 'inviteId', 128) &&
+        (!('authMode' in data) || data.authMode in ['google', 'direct_lookup']) &&
+        isOptStr(data, 'claimedLookupId', 128) &&
+        isOptStr(data, 'subscriptionStartDate', 20) &&
+        isOptStr(data, 'subscriptionEndDate', 20) &&
+        isOptTimestamp(data, 'subscriptionStartAt') &&
+        isOptTimestamp(data, 'subscriptionEndAt') &&
+        data.permissions is map &&
+        isOptTimestamp(data, 'lastLoginAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvite(data) {
+      return data.keys().hasAll(['email', 'displayName', 'role', 'status', 'permissions', 'invitedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'tenantId', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'authMode', 'claimedLookupId', 'notifiedAt', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'invitedByUid', 'createdAt', 'updatedAt']) &&
+        isStr(data.email, 0, 200) &&
+        (data.email.size() >= 3 ||
+         (('normalizedPhone' in data) && data.normalizedPhone is string && data.normalizedPhone.size() >= 8) ||
+         (('partnerCode' in data) && data.partnerCode is string && data.partnerCode.size() >= 3)) &&
+        isStr(data.displayName, 1, 160) &&
+        isOptStr(data, 'phoneNumber', 32) &&
+        isOptStr(data, 'normalizedPhone', 32) &&
+        isOptStr(data, 'partnerCode', 32) &&
+        data.role in ['Super Admin', 'Admin', 'Finance', 'Pengelola', 'Investor'] &&
+        data.status in ['active', 'inactive', 'claimed'] &&
+        (!('approvalStatus' in data) || data.approvalStatus in ['pending', 'approved']) &&
+        isOptStr(data, 'tenantId', 128) &&
+        isOptStr(data, 'workspaceName', 160) &&
+        isOptStr(data, 'invitedByTenantId', 128) &&
+        isOptBool(data, 'restrictedToGrantedModules') &&
+        (!('authMode' in data) || data.authMode in ['google', 'direct_lookup']) &&
+        isOptStr(data, 'claimedLookupId', 128) &&
+        isOptStr(data, 'notifiedAt', 64) &&
+        isOptStr(data, 'subscriptionStartDate', 20) &&
+        isOptStr(data, 'subscriptionEndDate', 20) &&
+        isOptTimestamp(data, 'subscriptionStartAt') &&
+        isOptTimestamp(data, 'subscriptionEndAt') &&
+        data.permissions is map &&
+        isStr(data.invitedByUid, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLoginLookup(data) {
+      return data.keys().hasAll(['lookupType', 'inviteId', 'tenantId', 'workspaceName', 'role', 'status', 'emailRequired', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['lookupType', 'inviteId', 'targetUid', 'tenantId', 'workspaceName', 'role', 'status', 'emailRequired', 'emailHintMasked', 'subscriptionStartDate', 'subscriptionEndDate', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.lookupType in ['phone', 'partnerCode'] &&
+        isStr(data.inviteId, 0, 128) &&
+        isOptStr(data, 'targetUid', 128) &&
+        isStr(data.tenantId, 1, 128) &&
+        isStr(data.workspaceName, 1, 160) &&
+        data.role in ['Super Admin', 'Admin', 'Finance', 'Pengelola', 'Investor'] &&
+        data.status in ['active', 'inactive', 'claimed'] &&
+        data.emailRequired is bool &&
+        isOptStr(data, 'emailHintMasked', 200) &&
+        isOptStr(data, 'subscriptionStartDate', 20) &&
+        isOptStr(data, 'subscriptionEndDate', 20) &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll(['tenantId', 'workspaceName', 'ownerUid', 'ownerEmail', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'workspaceName', 'ownerUid', 'ownerEmail', 'ownerPhone', 'partnerCode', 'createdByUid', 'status', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'createdAt', 'updatedAt']) &&
+        isStr(data.tenantId, 2, 128) &&
+        data.tenantId != 'default' &&
+        isStr(data.workspaceName, 1, 160) &&
+        isStr(data.ownerUid, 1, 128) &&
+        isStr(data.ownerEmail, 3, 200) &&
+        isOptStr(data, 'ownerPhone', 32) &&
+        isOptStr(data, 'partnerCode', 32) &&
+        isOptStr(data, 'createdByUid', 128) &&
+        data.status in ['active', 'inactive'] &&
+        isOptStr(data, 'subscriptionStartDate', 20) &&
+        isOptStr(data, 'subscriptionEndDate', 20) &&
+        isOptTimestamp(data, 'subscriptionStartAt') &&
+        isOptTimestamp(data, 'subscriptionEndAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceProfile(data) {
+      return data.keys().hasAll(['tenantId', 'workspaceName', 'ownerUid', 'status', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'workspaceName', 'ownerUid', 'ownerEmail', 'ownerPhone', 'partnerCode', 'farmAddress', 'farmWhatsapp', 'status', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.tenantId, 2, 128) &&
+        data.tenantId != 'default' &&
+        isStr(data.workspaceName, 1, 160) &&
+        isStr(data.ownerUid, 1, 128) &&
+        isOptStr(data, 'ownerEmail', 200) &&
+        isOptStr(data, 'ownerPhone', 32) &&
+        isOptStr(data, 'partnerCode', 32) &&
+        isOptStr(data, 'farmAddress', 400) &&
+        isOptStr(data, 'farmWhatsapp', 40) &&
+        data.status in ['active', 'inactive'] &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['uid', 'tenantId', 'displayName', 'role', 'status', 'permissions', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'tenantId', 'email', 'displayName', 'phoneNumber', 'partnerCode', 'role', 'status', 'restrictedToGrantedModules', 'authMode', 'permissions', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.uid, 1, 128) &&
+        isStr(data.tenantId, 2, 128) &&
+        data.tenantId != 'default' &&
+        isOptStr(data, 'email', 200) &&
+        isStr(data.displayName, 1, 160) &&
+        isOptStr(data, 'phoneNumber', 32) &&
+        isOptStr(data, 'partnerCode', 32) &&
+        data.role in ['Super Admin', 'Admin', 'Finance', 'Pengelola', 'Investor'] &&
+        data.status in ['active', 'inactive'] &&
+        isOptBool(data, 'restrictedToGrantedModules') &&
+        (!('authMode' in data) || data.authMode in ['google', 'direct_lookup']) &&
+        data.permissions is map &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPublicBranding(data) {
+      return data.keys().hasAll(['farmName', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['appLogoUrl', 'farmName', 'updatedBy', 'updatedAt']) &&
+        isOptStr(data, 'appLogoUrl', 65000) &&
+        isStr(data.farmName, 1, 160) &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidRoleConfig(data) {
+      return data.keys().hasAll(['name', 'permissions', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'description', 'permissions', 'updatedBy', 'updatedAt']) &&
+        isStr(data.name, 1, 64) &&
+        isOptStr(data, 'description', 400) &&
+        data.permissions is map &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidRoleChecklist(data) {
+      return data.keys().hasAll(['role', 'title', 'checked', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['role', 'title', 'category', 'description', 'moduleKey', 'checked', 'checkedBy', 'checkedAt', 'required', 'sortOrder', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.role in ['Admin', 'Finance', 'Pengelola', 'Investor'] &&
+        isStr(data.title, 1, 200) &&
+        isOptStr(data, 'category', 80) &&
+        isOptStr(data, 'description', 400) &&
+        isOptStr(data, 'moduleKey', 64) &&
+        data.checked is bool &&
+        isOptStr(data, 'checkedBy', 160) &&
+        isOptStr(data, 'checkedAt', 64) &&
+        isOptBool(data, 'required') &&
+        isOptNum(data, 'sortOrder') &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['trxNumber', 'date', 'trxType', 'category', 'total', 'paymentStatus', 'paymentMethod', 'cycleId', 'debitAccountCode', 'creditAccountCode', 'validationStatus', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['trxNumber', 'date', 'trxType', 'category', 'ownerName', 'counterparty', 'buyerType', 'saleType', 'description', 'item', 'quantity', 'unit', 'unitPrice', 'total', 'paidAmount', 'paymentStatus', 'paymentMethod', 'notes', 'cycleId', 'debitAccountCode', 'creditAccountCode', 'validationStatus', 'approved', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.trxNumber, 1, 64) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.trxType, 1, 64) &&
+        isStr(data.category, 1, 80) &&
+        isOptStr(data, 'ownerName', 120) &&
+        isOptStr(data, 'counterparty', 160) &&
+        isOptStr(data, 'buyerType', 64) &&
+        isOptStr(data, 'saleType', 64) &&
+        isOptStr(data, 'description', 500) &&
+        isOptStr(data, 'item', 160) &&
+        isOptNum(data, 'quantity') &&
+        isOptStr(data, 'unit', 32) &&
+        isOptNum(data, 'unitPrice') &&
+        isNum(data.total) &&
+        isOptNum(data, 'paidAmount') &&
+        isStr(data.paymentStatus, 1, 40) &&
+        isStr(data.paymentMethod, 1, 40) &&
+        isOptStr(data, 'notes', 500) &&
+        isStr(data.cycleId, 1, 64) &&
+        isStr(data.debitAccountCode, 1, 32) &&
+        isStr(data.creditAccountCode, 1, 32) &&
+        isStr(data.validationStatus, 1, 40) &&
+        isOptBool(data, 'approved') &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSale(data) {
+      return data.keys().hasAll(['transactionId', 'date', 'productOwner', 'customerName', 'productName', 'volumeKg', 'total', 'paymentStatus', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['transactionId', 'trxNumber', 'date', 'buyerType', 'productOwner', 'customerName', 'productName', 'volumeKg', 'pricePerKg', 'total', 'paidAmount', 'paymentStatus', 'paymentMethod', 'isTiramoRevenue', 'isConsignment', 'isFree', 'cycleId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.transactionId, 1, 128) &&
+        isOptStr(data, 'trxNumber', 64) &&
+        isStr(data.date, 8, 20) &&
+        isOptStr(data, 'buyerType', 64) &&
+        isStr(data.productOwner, 1, 120) &&
+        isStr(data.customerName, 1, 160) &&
+        isStr(data.productName, 1, 160) &&
+        isNum(data.volumeKg) &&
+        isOptNum(data, 'pricePerKg') &&
+        isNum(data.total) &&
+        isOptNum(data, 'paidAmount') &&
+        isStr(data.paymentStatus, 1, 40) &&
+        isOptStr(data, 'paymentMethod', 40) &&
+        isOptBool(data, 'isTiramoRevenue') &&
+        isOptBool(data, 'isConsignment') &&
+        isOptBool(data, 'isFree') &&
+        isOptStr(data, 'cycleId', 64) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll(['invoiceNumber', 'invoiceDate', 'dueDate', 'customerName', 'items', 'total', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['invoiceNumber', 'invoiceDate', 'dueDate', 'periodStart', 'periodEnd', 'transactionId', 'transactionIds', 'customerName', 'customerAddress', 'customerWhatsapp', 'items', 'total', 'paidAmount', 'notes', 'paymentMethod', 'bankInfo', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.invoiceNumber, 1, 64) &&
+        isStr(data.invoiceDate, 8, 20) &&
+        isStr(data.dueDate, 8, 20) &&
+        isOptStr(data, 'periodStart', 20) &&
+        isOptStr(data, 'periodEnd', 20) &&
+        isOptStr(data, 'transactionId', 128) &&
+        (!('transactionIds' in data) || (data.transactionIds is list && data.transactionIds.size() <= 200)) &&
+        isStr(data.customerName, 1, 160) &&
+        isOptStr(data, 'customerAddress', 400) &&
+        isOptStr(data, 'customerWhatsapp', 40) &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && data.items[0] is map &&
+        isNum(data.total) &&
+        isOptNum(data, 'paidAmount') &&
+        isOptStr(data, 'notes', 500) &&
+        isOptStr(data, 'paymentMethod', 64) &&
+        isOptStr(data, 'bankInfo', 300) &&
+        data.status in ['Lunas', 'Piutang', 'Sebagian'] &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduction(data) {
+      return data.keys().hasAll(['date', 'cycleId', 'harvestKg', 'soldKg', 'freeKg', 'baglogCount', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['date', 'cycleId', 'harvestKg', 'soldKg', 'freeKg', 'baglogCount', 'notes', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.cycleId, 1, 64) &&
+        isNum(data.harvestKg) &&
+        isNum(data.soldKg) &&
+        isNum(data.freeKg) &&
+        isNum(data.baglogCount) &&
+        isOptStr(data, 'notes', 500) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBaglog(data) {
+      return data.keys().hasAll(['batchCode', 'cycleId', 'quantity', 'weightPerBaglogKg', 'potentialHarvestKg', 'entryDate', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['batchCode', 'cycleId', 'quantity', 'weightPerBaglogKg', 'potentialHarvestKg', 'entryDate', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.batchCode, 1, 64) &&
+        isStr(data.cycleId, 1, 64) &&
+        isNum(data.quantity) &&
+        isNum(data.weightPerBaglogKg) &&
+        isNum(data.potentialHarvestKg) &&
+        isStr(data.entryDate, 8, 20) &&
+        isStr(data.status, 1, 40) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['date', 'workerId', 'workerName', 'workDays', 'wageScheme', 'rate', 'totalWage', 'cycleId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['date', 'workerId', 'workerName', 'workDays', 'harvestKg', 'wageScheme', 'rate', 'kgForWage', 'totalWage', 'cycleId', 'notes', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.workerId, 1, 128) &&
+        isStr(data.workerName, 1, 160) &&
+        isNum(data.workDays) &&
+        isOptNum(data, 'harvestKg') &&
+        data.wageScheme in ['Harian', 'Per KG'] &&
+        isNum(data.rate) &&
+        isOptNum(data, 'kgForWage') &&
+        isNum(data.totalWage) &&
+        isStr(data.cycleId, 1, 64) &&
+        isOptStr(data, 'notes', 400) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPayroll(data) {
+      return data.keys().hasAll(['date', 'workerId', 'workerName', 'amount', 'paymentMethod', 'transactionId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['date', 'workerId', 'workerName', 'amount', 'periodMonth', 'paymentMethod', 'transactionId', 'notes', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.workerId, 1, 128) &&
+        isStr(data.workerName, 1, 160) &&
+        isNum(data.amount) &&
+        isOptStr(data, 'periodMonth', 16) &&
+        isStr(data.paymentMethod, 1, 40) &&
+        isStr(data.transactionId, 1, 128) &&
+        isOptStr(data, 'notes', 400) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidClimate(data) {
+      return data.keys().hasAll(['date', 'temp07', 'rh07', 'temp12', 'rh12', 'temp15', 'rh15', 'avgTemp', 'avgRh', 'tempStatus', 'rhStatus', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['date', 'temp07', 'rh07', 'temp12', 'rh12', 'temp15', 'rh15', 'avgTemp', 'avgRh', 'tempStatus', 'rhStatus', 'warning', 'cycleId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.date, 8, 20) &&
+        isNum(data.temp07) && isNum(data.rh07) &&
+        isNum(data.temp12) && isNum(data.rh12) &&
+        isNum(data.temp15) && isNum(data.rh15) &&
+        isNum(data.avgTemp) && isNum(data.avgRh) &&
+        isStr(data.tempStatus, 1, 40) &&
+        isStr(data.rhStatus, 1, 40) &&
+        isOptStr(data, 'warning', 200) &&
+        isOptStr(data, 'cycleId', 64) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAccount(data) {
+      return data.keys().hasAll(['code', 'name', 'type', 'normalBalance', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['code', 'name', 'type', 'normalBalance', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.code, 1, 32) &&
+        isStr(data.name, 1, 160) &&
+        data.type in ['Aset', 'Kewajiban', 'Ekuitas', 'Pendapatan', 'Beban'] &&
+        data.normalBalance in ['Debit', 'Kredit'] &&
+        data.active is bool &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidJournalEntry(data) {
+      return data.keys().hasAll(['journalNumber', 'date', 'transactionId', 'trxNumber', 'description', 'totalDebit', 'totalCredit', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['journalNumber', 'date', 'transactionId', 'trxNumber', 'description', 'totalDebit', 'totalCredit', 'isCorrection', 'correctsJournalId', 'cycleId', 'createdBy', 'createdAt']) &&
+        isStr(data.journalNumber, 1, 64) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.transactionId, 1, 128) &&
+        isStr(data.trxNumber, 1, 64) &&
+        isStr(data.description, 1, 500) &&
+        isNum(data.totalDebit) &&
+        isNum(data.totalCredit) &&
+        data.totalDebit == data.totalCredit &&
+        isOptBool(data, 'isCorrection') &&
+        isOptStr(data, 'correctsJournalId', 128) &&
+        isOptStr(data, 'cycleId', 64) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidJournalLine(data) {
+      return data.keys().hasAll(['journalEntryId', 'date', 'accountCode', 'accountName', 'debit', 'credit', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['journalEntryId', 'journalNumber', 'date', 'transactionId', 'trxNumber', 'accountCode', 'accountName', 'description', 'debit', 'credit', 'cycleId', 'createdBy', 'createdAt']) &&
+        isStr(data.journalEntryId, 1, 128) &&
+        isOptStr(data, 'journalNumber', 64) &&
+        isStr(data.date, 8, 20) &&
+        isOptStr(data, 'transactionId', 128) &&
+        isOptStr(data, 'trxNumber', 64) &&
+        isStr(data.accountCode, 1, 32) &&
+        isStr(data.accountName, 1, 160) &&
+        isOptStr(data, 'description', 500) &&
+        isNum(data.debit) &&
+        isNum(data.credit) &&
+        isOptStr(data, 'cycleId', 64) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOpex(data) {
+      return data.keys().hasAll(['transactionId', 'date', 'category', 'item', 'total', 'allocationScheme', 'cycleId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['transactionId', 'date', 'category', 'item', 'description', 'quantity', 'unit', 'unitPrice', 'total', 'ownerBearer', 'allocationScheme', 'cycleId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.transactionId, 1, 128) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.category, 1, 80) &&
+        isStr(data.item, 1, 160) &&
+        isOptStr(data, 'description', 500) &&
+        isOptNum(data, 'quantity') &&
+        isOptStr(data, 'unit', 32) &&
+        isOptNum(data, 'unitPrice') &&
+        isNum(data.total) &&
+        isOptStr(data, 'ownerBearer', 120) &&
+        data.allocationScheme in ['Merata', 'Bobot Baglog', 'Khusus'] &&
+        isStr(data.cycleId, 1, 64) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCapex(data) {
+      return data.keys().hasAll(['transactionId', 'date', 'category', 'assetName', 'total', 'usefulLifeMonths', 'monthlyDepreciation', 'allocationScheme', 'cycleId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['transactionId', 'date', 'category', 'assetName', 'quantity', 'unit', 'unitPrice', 'total', 'usefulLifeMonths', 'monthlyDepreciation', 'allocationScheme', 'cycleId', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.transactionId, 1, 128) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.category, 1, 80) &&
+        isStr(data.assetName, 1, 160) &&
+        isOptNum(data, 'quantity') &&
+        isOptStr(data, 'unit', 32) &&
+        isOptNum(data, 'unitPrice') &&
+        isNum(data.total) &&
+        isNum(data.usefulLifeMonths) &&
+        isNum(data.monthlyDepreciation) &&
+        data.allocationScheme in ['CAPEX Umum', 'CAPEX Rak'] &&
+        isStr(data.cycleId, 1, 64) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAsset(data) {
+      return data.keys().hasAll(['capexId', 'assetName', 'category', 'acquisitionDate', 'acquisitionCost', 'usefulLifeMonths', 'monthlyDepreciation', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['capexId', 'assetName', 'category', 'acquisitionDate', 'acquisitionCost', 'usefulLifeMonths', 'monthlyDepreciation', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.capexId, 1, 128) &&
+        isStr(data.assetName, 1, 160) &&
+        isStr(data.category, 1, 80) &&
+        isStr(data.acquisitionDate, 8, 20) &&
+        isNum(data.acquisitionCost) &&
+        isNum(data.usefulLifeMonths) &&
+        isNum(data.monthlyDepreciation) &&
+        data.active is bool &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvestor(data) {
+      return data.keys().hasAll(['name', 'agreedCapital', 'actualCapital', 'ownershipPct', 'baglogCount', 'opexWeightPct', 'capexWeightPct', 'effectiveDate', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'email', 'agreedCapital', 'actualCapital', 'ownershipPct', 'baglogCount', 'opexWeightPct', 'capexWeightPct', 'effectiveDate', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.name, 1, 160) &&
+        isOptStr(data, 'email', 200) &&
+        isNum(data.agreedCapital) &&
+        isNum(data.actualCapital) &&
+        isNum(data.ownershipPct) &&
+        isNum(data.baglogCount) &&
+        isNum(data.opexWeightPct) &&
+        isNum(data.capexWeightPct) &&
+        isStr(data.effectiveDate, 8, 20) &&
+        data.active is bool &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvestorCapitalLog(data) {
+      return data.keys().hasAll(['investorId', 'investorName', 'date', 'changeType', 'amount', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['investorId', 'investorName', 'date', 'changeType', 'amount', 'transactionId', 'notes', 'createdBy', 'createdAt']) &&
+        isStr(data.investorId, 1, 128) &&
+        isStr(data.investorName, 1, 160) &&
+        isStr(data.date, 8, 20) &&
+        isStr(data.changeType, 1, 64) &&
+        isNum(data.amount) &&
+        isOptStr(data, 'transactionId', 128) &&
+        isOptStr(data, 'notes', 400) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidProfitSnapshot(data) {
+      return data.keys().hasAll(['cycleId', 'cycleName', 'finalizedAt', 'finalizedBy', 'revenueTiramo', 'totalCost', 'netProfit', 'zakatAmount', 'profitAfterZakat', 'investorDistributions', 'createdAt']) &&
+        data.keys().hasOnly(['cycleId', 'cycleName', 'startDate', 'cutoffDate', 'cycleMonths', 'includeOpex', 'includeCapex', 'includeZakat', 'investorSharePct', 'managementSharePct', 'anjarSharePct', 'mulkanSharePct', 'finalizedAt', 'finalizedBy', 'revenueTiramo', 'opexCycle', 'capexCycle', 'totalCost', 'netProfit', 'agreedNetProfit', 'zakatRate', 'zakatAmount', 'profitAfterZakat', 'investorShare', 'managementShare', 'anjarShare', 'mulkanShare', 'investorDistributions', 'notes', 'createdAt', 'updatedBy', 'updatedAt']) &&
+        isStr(data.cycleId, 1, 64) &&
+        isStr(data.cycleName, 1, 120) &&
+        isOptStr(data, 'startDate', 20) &&
+        isOptStr(data, 'cutoffDate', 20) &&
+        isOptNum(data, 'cycleMonths') &&
+        isOptBool(data, 'includeOpex') &&
+        isOptBool(data, 'includeCapex') &&
+        isOptBool(data, 'includeZakat') &&
+        isOptNum(data, 'investorSharePct') &&
+        isOptNum(data, 'managementSharePct') &&
+        isOptNum(data, 'anjarSharePct') &&
+        isOptNum(data, 'mulkanSharePct') &&
+        data.finalizedAt is timestamp &&
+        isStr(data.finalizedBy, 1, 128) &&
+        isNum(data.revenueTiramo) &&
+        isOptNum(data, 'opexCycle') &&
+        isOptNum(data, 'capexCycle') &&
+        isNum(data.totalCost) &&
+        isNum(data.netProfit) &&
+        isOptNum(data, 'agreedNetProfit') &&
+        isOptNum(data, 'zakatRate') &&
+        isNum(data.zakatAmount) &&
+        isNum(data.profitAfterZakat) &&
+        isOptNum(data, 'investorShare') &&
+        isOptNum(data, 'managementShare') &&
+        isOptNum(data, 'anjarShare') &&
+        isOptNum(data, 'mulkanShare') &&
+        data.investorDistributions is list && data.investorDistributions.size() <= 100 &&
+        (data.investorDistributions.size() == 0 || data.investorDistributions[0] is map) &&
+        isOptStr(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        isOptStr(data, 'updatedBy', 128) &&
+        isOptTimestamp(data, 'updatedAt');
+    }
+
+    function isValidSimulation(data) {
+      return data.keys().hasAll(['name', 'baseCycleId', 'cycles', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'baseCycleId', 'cycles', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.name, 1, 160) &&
+        isStr(data.baseCycleId, 1, 64) &&
+        data.cycles is list && data.cycles.size() >= 1 && data.cycles.size() <= 12 && data.cycles[0] is map &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMasterData(data) {
+      return data.keys().hasAll(['group', 'code', 'label', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isStr(data.group, 1, 80) &&
+        isStr(data.code, 1, 64) &&
+        isStr(data.label, 1, 160) &&
+        isOptStr(data, 'value', 400) &&
+        isOptNum(data, 'numericValue') &&
+        (!('extra' in data) || data.extra is map) &&
+        data.active is bool &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReconciliation(data) {
+      return data.keys().hasAll(['key', 'label', 'referenceValue', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['key', 'label', 'referenceValue', 'notes', 'updatedBy', 'updatedAt']) &&
+        isStr(data.key, 1, 80) &&
+        isStr(data.label, 1, 160) &&
+        isNum(data.referenceValue) &&
+        isOptStr(data, 'notes', 500) &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['activityId', 'actorUid', 'actorName', 'actorEmail', 'actorRole', 'actionType', 'module', 'description', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['activityId', 'actorUid', 'actorName', 'actorEmail', 'actorRole', 'actionType', 'module', 'targetId', 'beforeSummary', 'afterSummary', 'description', 'status', 'createdAt']) &&
+        isStr(data.activityId, 1, 64) &&
+        isStr(data.actorUid, 1, 128) &&
+        isStr(data.actorName, 1, 160) &&
+        isStr(data.actorEmail, 3, 200) &&
+        isStr(data.actorRole, 1, 64) &&
+        isStr(data.actionType, 1, 64) &&
+        isStr(data.module, 1, 64) &&
+        isOptStr(data, 'targetId', 128) &&
+        isOptStr(data, 'beforeSummary', 1000) &&
+        isOptStr(data, 'afterSummary', 1000) &&
+        isStr(data.description, 1, 500) &&
+        isStr(data.status, 1, 32) &&
+        data.createdAt == request.time;
+    }
+
+    function isValidAppSetting(data) {
+      return data.keys().hasAll(['farmName', 'zakatRate', 'tempMin', 'tempMax', 'rhMin', 'rhMax', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['farmName', 'farmAddress', 'farmWhatsapp', 'bankInfo', 'appLogoUrl', 'zakatRate', 'investorSharePct', 'managementSharePct', 'anjarSharePct', 'mulkanSharePct', 'tempMin', 'tempMax', 'rhMin', 'rhMax', 'baglogExcellentMin', 'baglogGoodMin', 'baglogFairMin', 'harvestWageRatePerKg', 'reportCutoffDay', 'updatedBy', 'updatedAt']) &&
+        isStr(data.farmName, 1, 160) &&
+        isOptStr(data, 'farmAddress', 400) &&
+        isOptStr(data, 'farmWhatsapp', 40) &&
+        isOptStr(data, 'bankInfo', 400) &&
+        isOptStr(data, 'appLogoUrl', 65000) &&
+        isNum(data.zakatRate) &&
+        isOptNum(data, 'investorSharePct') &&
+        isOptNum(data, 'managementSharePct') &&
+        isOptNum(data, 'anjarSharePct') &&
+        isOptNum(data, 'mulkanSharePct') &&
+        isNum(data.tempMin) && isNum(data.tempMax) &&
+        isNum(data.rhMin) && isNum(data.rhMax) &&
+        isOptNum(data, 'baglogExcellentMin') &&
+        isOptNum(data, 'baglogGoodMin') &&
+        isOptNum(data, 'baglogFairMin') &&
+        isOptNum(data, 'harvestWageRatePerKg') &&
+        isOptNum(data, 'reportCutoffDay') &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidDataJob(data) {
+      return data.keys().hasAll(['jobType', 'module', 'fileName', 'rowCount', 'status', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['jobType', 'module', 'fileName', 'rowCount', 'status', 'summary', 'createdBy', 'createdAt']) &&
+        isStr(data.jobType, 1, 32) &&
+        isStr(data.module, 1, 64) &&
+        isStr(data.fileName, 1, 200) &&
+        isNum(data.rowCount) &&
+        isStr(data.status, 1, 40) &&
+        isOptStr(data, 'summary', 500) &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdAt == request.time;
+    }
+
+    function inviteCanBeManagedByActor(data) {
+      return (isDefaultSuperAdmin() && (docTenant(data) == 'default' || data.role == 'Super Admin')) ||
+        (isDefaultPengelola() && data.role == 'Super Admin' && docTenant(data) != 'default' && ('restrictedToGrantedModules' in data) && data.restrictedToGrantedModules == true) ||
+        (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'create') && docTenant(data) == userTenant() && data.role != 'Super Admin');
+    }
+
+    // --- System & Multi-Tenant Identity Collections ---
+    match /systemConfig/bootstrap {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        !hasBootstrap() &&
+        isValidBootstrap(incoming()) &&
+        incoming().superAdminUid == request.auth.uid &&
+        incoming().superAdminEmail.lower() == authEmailLower();
+      allow update, delete: if false;
+    }
+
+    match /publicBranding/{brandId} {
+      allow get: if brandId == 'default';
+      allow list: if false;
+      allow create, update: if brandId == 'default' &&
+        isDefaultTenant() &&
+        hasPerm('settings', 'edit') &&
+        isValidPublicBranding(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (
+        request.auth.uid == uid ||
+        (isDefaultTenant() && (hasPerm('users', 'view') || isDefaultPengelola())) ||
+        (!isDefaultTenant() && hasPerm('users', 'view') && docTenant(existing()) == userTenant())
+      );
+      allow list: if isAuthIdentityValid() && (
+        resource.data.uid == request.auth.uid ||
+        (isDefaultTenant() && (hasPerm('users', 'view') || isDefaultPengelola())) ||
+        (!isDefaultTenant() && hasPerm('users', 'view') && resource.data.tenantId == userTenant())
+      );
+      allow create: if isValidId(uid) && isSignedIn() && isValidUserDoc(incoming()) &&
+        incoming().createdAt == request.time && incoming().updatedAt == request.time && (
+          isDefaultSuperAdmin() ||
+          (
+            isVerifiedUser() &&
+            request.auth.uid == uid &&
+            incoming().uid == request.auth.uid &&
+            incoming().email.lower() == authEmailLower() && (
+              (!hasBootstrap() &&
+               existsAfter(bootstrapPath()) &&
+               getAfter(bootstrapPath()).data.superAdminUid == request.auth.uid &&
+               incoming().role == 'Super Admin' &&
+               docTenant(incoming()) == 'default' &&
+               incoming().status == 'active') ||
+              ('inviteId' in incoming() &&
+               isValidId(incoming().inviteId) &&
+               exists(/databases/$(database)/documents/userInvites/$(incoming().inviteId)) &&
+               (get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email.lower() == authEmailLower() ||
+                (get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email == '' &&
+                 getAfter(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email.lower() == authEmailLower() &&
+                 getAfter(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.status == 'claimed')) &&
+               get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.status == 'active' &&
+               incoming().role == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.role &&
+               docTenant(incoming()) == docTenant(get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data) &&
+               (!('restrictedToGrantedModules' in get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data) ||
+                get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.restrictedToGrantedModules == false ||
+                (('restrictedToGrantedModules' in incoming()) && incoming().restrictedToGrantedModules == true)) &&
+               (incoming().role != 'Super Admin' ||
+                (docTenant(incoming()) != 'default' &&
+                 ('restrictedToGrantedModules' in incoming()) &&
+                 incoming().restrictedToGrantedModules == true &&
+                 incoming().permissions == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.permissions)) &&
+               incoming().status == 'active')
+            )
+          ) ||
+          (
+            request.auth.uid == uid &&
+            incoming().uid == request.auth.uid &&
+            ('authMode' in incoming()) && incoming().authMode == 'direct_lookup' &&
+            ('claimedLookupId' in incoming()) && isValidId(incoming().claimedLookupId) &&
+            ('inviteId' in incoming()) && isValidId(incoming().inviteId) &&
+            exists(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)) &&
+            exists(/databases/$(database)/documents/userInvites/$(incoming().inviteId)) &&
+            get(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)).data.inviteId == incoming().inviteId &&
+            get(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)).data.status in ['active', 'claimed'] &&
+            get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.status in ['active', 'claimed'] &&
+            incoming().role == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.role &&
+            docTenant(incoming()) == docTenant(get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data) &&
+            (!('restrictedToGrantedModules' in get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data) ||
+             get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.restrictedToGrantedModules == false ||
+             (('restrictedToGrantedModules' in incoming()) && incoming().restrictedToGrantedModules == true)) &&
+            (incoming().role != 'Super Admin' ||
+             (docTenant(incoming()) != 'default' &&
+              ('restrictedToGrantedModules' in incoming()) &&
+              incoming().restrictedToGrantedModules == true &&
+              incoming().permissions == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.permissions)) &&
+            incoming().status == 'active'
+          )
+        );
+      allow update: if isValidId(uid) && isSignedIn() && isValidUserDoc(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        docTenant(incoming()) == docTenant(existing()) && (
+          (request.auth.uid == uid && isActiveUser() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'themeMode', 'themeColors', 'lastLoginAt', 'updatedAt'])) ||
+          (request.auth.uid == uid &&
+           ('authMode' in incoming()) && incoming().authMode == 'direct_lookup' &&
+           ('inviteId' in existing()) && existing().inviteId is string && existing().inviteId != '' &&
+           exists(/databases/$(database)/documents/userInvites/$(existing().inviteId)) &&
+           get(/databases/$(database)/documents/userInvites/$(existing().inviteId)).data.status in ['active', 'claimed'] &&
+           incoming().role == get(/databases/$(database)/documents/userInvites/$(existing().inviteId)).data.role &&
+           incoming().permissions == get(/databases/$(database)/documents/userInvites/$(existing().inviteId)).data.permissions &&
+           incoming().status == 'active' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'authMode', 'claimedLookupId', 'status', 'role', 'workspaceName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'permissions', 'lastLoginAt', 'updatedAt'])) ||
+          (isDefaultSuperAdmin() && (docTenant(existing()) == 'default' || (existing().role == 'Super Admin' && docTenant(existing()) != 'default')) &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
+          (isDefaultPengelola() && existing().role == 'Super Admin' && docTenant(existing()) != 'default' &&
+           incoming().role == 'Super Admin' && incoming().restrictedToGrantedModules == true &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'status', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
+          (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'edit') &&
+           docTenant(existing()) == userTenant() && existing().role != 'Super Admin' && incoming().role != 'Super Admin' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'permissions', 'updatedAt']))
+        );
+      allow delete: if isValidId(uid) && uid != request.auth.uid && isAuthIdentityValid() && (
+        (isDefaultSuperAdmin() && (docTenant(existing()) != 'default' || existing().role != 'Super Admin')) ||
+        (isDefaultPengelola() && existing().role == 'Super Admin' && docTenant(existing()) != 'default') ||
+        (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'delete') && docTenant(existing()) == userTenant() && existing().role != 'Super Admin')
+      );
+    }
+
+    match /userInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && isSignedIn() && (
+        (isVerifiedUser() && (resource.data.email.lower() == authEmailLower() || (resource.data.email == '' && resource.data.status == 'active'))) ||
+        (resource.data.status in ['active', 'claimed'] && (('normalizedPhone' in resource.data && resource.data.normalizedPhone != '') || ('partnerCode' in resource.data && resource.data.partnerCode != ''))) ||
+        (isDefaultTenant() && (hasPerm('users', 'view') || isDefaultPengelola())) ||
+        (!isDefaultTenant() && hasPerm('users', 'view') && docTenant(existing()) == userTenant())
+      );
+      allow list: if isSignedIn() && (
+        (isVerifiedUser() && resource.data.email.lower() == authEmailLower()) ||
+        (isDefaultTenant() && (hasPerm('users', 'view') || isDefaultPengelola())) ||
+        (!isDefaultTenant() && hasPerm('users', 'view') && resource.data.tenantId == userTenant())
+      );
+      allow create: if isValidId(inviteId) && isAuthIdentityValid() && isValidInvite(incoming()) &&
+        incoming().invitedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        inviteCanBeManagedByActor(incoming());
+      allow update: if isValidId(inviteId) && isSignedIn() && isValidInvite(incoming()) &&
+        incoming().invitedByUid == existing().invitedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        docTenant(incoming()) == docTenant(existing()) && (
+          (isVerifiedUser() &&
+           existing().email.lower() == authEmailLower() &&
+           incoming().email == existing().email &&
+           existing().status == 'active' &&
+           incoming().status == 'claimed' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalStatus', 'updatedAt']) &&
+           (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'approved')) ||
+          (isVerifiedUser() &&
+           existing().email == '' &&
+           existing().status == 'active' &&
+           incoming().status == 'claimed' &&
+           incoming().email.lower() == authEmailLower() &&
+           'claimedLookupId' in incoming() &&
+           isValidId(incoming().claimedLookupId) &&
+           exists(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)) &&
+           get(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)).data.inviteId == inviteId &&
+           get(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)).data.status == 'active' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'status', 'approvalStatus', 'claimedLookupId', 'updatedAt']) &&
+           (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'approved')) ||
+          (existing().status in ['active', 'claimed'] &&
+           incoming().status == 'claimed' &&
+           incoming().approvalStatus == 'approved' &&
+           incoming().authMode == 'direct_lookup' &&
+           'claimedLookupId' in incoming() &&
+           isValidId(incoming().claimedLookupId) &&
+           exists(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)) &&
+           get(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)).data.inviteId == inviteId &&
+           get(/databases/$(database)/documents/loginLookups/$(incoming().claimedLookupId)).data.status in ['active', 'claimed'] &&
+           existsAfter(userDocPath(request.auth.uid)) &&
+           getAfter(userDocPath(request.auth.uid)).data.inviteId == inviteId &&
+           getAfter(userDocPath(request.auth.uid)).data.authMode == 'direct_lookup' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'status', 'approvalStatus', 'authMode', 'claimedLookupId', 'updatedAt']) &&
+           (incoming().email == existing().email || (existing().email == '' && incoming().email.matches('^.+@direct\\.farmohub\\.local$')))) ||
+          (inviteCanBeManagedByActor(existing()) &&
+           incoming().email == existing().email &&
+           (existing().role != 'Super Admin' || incoming().role == 'Super Admin') &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'notifiedAt', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'permissions', 'updatedAt']))
+        );
+      allow delete: if isValidId(inviteId) && isAuthIdentityValid() && (
+        (isDefaultSuperAdmin() && (docTenant(existing()) == 'default' || existing().role == 'Super Admin')) ||
+        (isDefaultPengelola() && existing().role == 'Super Admin' && docTenant(existing()) != 'default') ||
+        (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'delete') && docTenant(existing()) == userTenant() && existing().role != 'Super Admin')
+      );
+    }
+
+    match /loginLookups/{lookupId} {
+      allow get: if isValidId(lookupId);
+      allow list: if false;
+      allow create: if isValidId(lookupId) && isAuthIdentityValid() && isValidLoginLookup(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isDefaultSuperAdmin() ||
+          (isDefaultPengelola() && incoming().role == 'Super Admin' && incoming().tenantId != 'default') ||
+          (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'create') && incoming().tenantId == userTenant() && incoming().role != 'Super Admin')
+        );
+      allow update: if isValidId(lookupId) && isSignedIn() && isValidLoginLookup(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time && (
+          isDefaultSuperAdmin() ||
+          (isDefaultPengelola() && existing().role == 'Super Admin' && existing().tenantId != 'default' && incoming().role == 'Super Admin' && incoming().tenantId == existing().tenantId) ||
+          (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'edit') && existing().tenantId == userTenant() && incoming().tenantId == userTenant() && incoming().role != 'Super Admin') ||
+          (existsAfter(userDocPath(request.auth.uid)) &&
+           existing().inviteId != '' &&
+           getAfter(userDocPath(request.auth.uid)).data.inviteId == existing().inviteId &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['targetUid', 'status', 'emailRequired', 'emailHintMasked', 'updatedBy', 'updatedAt']) &&
+           incoming().targetUid == request.auth.uid &&
+           incoming().status == 'claimed' && (
+             (isVerifiedUser() && incoming().emailRequired == true) ||
+             (getAfter(userDocPath(request.auth.uid)).data.authMode == 'direct_lookup' && incoming().emailRequired == existing().emailRequired)
+           ))
+        );
+      allow delete: if isValidId(lookupId) && isAuthIdentityValid() && (
+        isDefaultSuperAdmin() ||
+        (isDefaultPengelola() && existing().role == 'Super Admin' && existing().tenantId != 'default') ||
+        (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'delete') && existing().tenantId == userTenant())
+      );
+    }
+
+    match /workspaces/{tenantId} {
+      allow get: if isValidId(tenantId) && isAuthIdentityValid() && (
+        userTenant() == tenantId ||
+        hasWorkspaceMember(tenantId) ||
+        isDefaultSuperAdmin() ||
+        isDefaultPengelola()
+      );
+      allow list: if isAuthIdentityValid() && (
+        resource.data.tenantId == userTenant() ||
+        isDefaultSuperAdmin() ||
+        isDefaultPengelola()
+      );
+      allow create: if isValidId(tenantId) && isAuthIdentityValid() && isValidWorkspace(incoming()) &&
+        incoming().tenantId == tenantId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isDefaultSuperAdmin() ||
+          isDefaultPengelola() ||
+          (isWorkspaceOwner(tenantId) && incoming().ownerUid == request.auth.uid)
+        );
+      allow update: if isValidId(tenantId) && isAuthIdentityValid() && isValidWorkspace(incoming()) &&
+        (isWorkspaceOwner(tenantId) || isDefaultSuperAdmin() || isDefaultPengelola()) &&
+        incoming().tenantId == existing().tenantId &&
+        (incoming().ownerUid == existing().ownerUid || isWorkspaceOwner(tenantId)) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(tenantId) && (isDefaultSuperAdmin() || isDefaultPengelola());
+
+      // --- Isolated Tenant Subcollections (/workspaces/{tenantId}/...) ---
+      match /profile/{profileId} {
+        allow get: if isValidId(profileId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin() || isDefaultPengelola());
+        allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin() || isDefaultPengelola();
+        allow create: if isValidId(profileId) && isAuthIdentityValid() && isValidWorkspaceProfile(incoming()) &&
+          incoming().tenantId == tenantId &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola() ||
+            (isWorkspaceOwner(tenantId) && incoming().ownerUid == request.auth.uid)
+          );
+        allow update: if isValidId(profileId) && isAuthIdentityValid() && isValidWorkspaceProfile(incoming()) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().updatedAt == request.time && (
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola() ||
+            (isWorkspaceOwner(tenantId) && incoming().ownerUid == existing().ownerUid)
+          );
+        allow delete: if isValidId(profileId) && (isDefaultSuperAdmin() || isDefaultPengelola());
+      }
+
+      match /members/{memberUid} {
+        allow get: if isValidId(memberUid) && isAuthIdentityValid() && (
+          (isWorkspaceTenant(tenantId) && (request.auth.uid == memberUid || hasPerm('users', 'view') || isWorkspaceOwner(tenantId))) ||
+          isDefaultSuperAdmin() ||
+          isDefaultPengelola()
+        );
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('users', 'view') || isWorkspaceOwner(tenantId))) ||
+          isDefaultSuperAdmin() ||
+          isDefaultPengelola();
+        allow create: if isValidId(memberUid) && isSignedIn() && isValidWorkspaceMember(incoming()) &&
+          incoming().uid == memberUid &&
+          incoming().tenantId == tenantId &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            isDefaultSuperAdmin() ||
+            (isDefaultPengelola() && incoming().role == 'Super Admin' && incoming().restrictedToGrantedModules == true) ||
+            (isWorkspaceOwner(tenantId) && hasPerm('users', 'create') && incoming().role != 'Super Admin') ||
+            (request.auth.uid == memberUid &&
+             existsAfter(userDocPath(request.auth.uid)) &&
+             getAfter(userDocPath(request.auth.uid)).data.status == 'active' &&
+             docTenant(getAfter(userDocPath(request.auth.uid)).data) == tenantId &&
+             incoming().role == getAfter(userDocPath(request.auth.uid)).data.role &&
+             incoming().permissions == getAfter(userDocPath(request.auth.uid)).data.permissions &&
+             incoming().status == 'active')
+          );
+        allow update: if isValidId(memberUid) && isAuthIdentityValid() && isValidWorkspaceMember(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().updatedAt == request.time && (
+            isDefaultSuperAdmin() ||
+            (isDefaultPengelola() && existing().role == 'Super Admin' && incoming().role == 'Super Admin' && incoming().restrictedToGrantedModules == true) ||
+            (isWorkspaceOwner(tenantId) && hasPerm('users', 'edit') && existing().role != 'Super Admin' && incoming().role != 'Super Admin')
+          );
+        allow delete: if isValidId(memberUid) && memberUid != request.auth.uid && isAuthIdentityValid() && (
+          isDefaultSuperAdmin() ||
+          (isDefaultPengelola() && existing().role == 'Super Admin') ||
+          (isWorkspaceOwner(tenantId) && hasPerm('users', 'delete') && existing().role != 'Super Admin')
+        );
+      }
+
+      match /roles/{roleId} {
+        allow get: if isValidId(roleId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('users', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(roleId) && isWorkspaceTenant(tenantId) && (hasPerm('users', 'create') || isWorkspaceOwner(tenantId)) &&
+          isValidRoleConfig(incoming()) && incoming().updatedBy == request.auth.uid;
+        allow update: if isValidId(roleId) && isWorkspaceTenant(tenantId) && (hasPerm('users', 'edit') || isWorkspaceOwner(tenantId)) &&
+          isValidRoleConfig(incoming()) && incoming().updatedBy == request.auth.uid;
+        allow delete: if isValidId(roleId) && isWorkspaceTenant(tenantId) && hasPerm('users', 'delete');
+      }
+
+      match /roleChecklists/{checklistId} {
+        allow get: if isValidId(checklistId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
+        allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
+        allow create: if isValidId(checklistId) && isWorkspaceTenant(tenantId) && (hasPerm('users', 'create') || isWorkspaceOwner(tenantId)) &&
+          isValidRoleChecklist(incoming()) && incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(checklistId) && isWorkspaceTenant(tenantId) && isValidRoleChecklist(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
+            hasPerm('users', 'edit') ||
+            (existing().role == userDoc().role && incoming().diff(existing()).affectedKeys().hasOnly(['checked', 'checkedBy', 'checkedAt', 'updatedAt']))
+          );
+        allow delete: if isValidId(checklistId) && isWorkspaceTenant(tenantId) && hasPerm('users', 'delete');
+      }
+
+      match /transactions/{transactionId} {
+        allow get: if isValidId(transactionId) && ((isWorkspaceTenant(tenantId) && (hasPerm('transactions', 'view') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('transactions', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(transactionId) && isWorkspaceTenant(tenantId) && (hasPerm('transactions', 'create') || hasPerm('sales', 'create') || hasPerm('opex', 'create') || hasPerm('capex', 'create') || hasPerm('payroll', 'create')) && isValidTransaction(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(transactionId) && isWorkspaceTenant(tenantId) && (hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidTransaction(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'trxType', 'category', 'ownerName', 'counterparty', 'buyerType', 'saleType', 'description', 'item', 'quantity', 'unit', 'unitPrice', 'total', 'paidAmount', 'paymentStatus', 'paymentMethod', 'notes', 'cycleId', 'debitAccountCode', 'creditAccountCode', 'validationStatus', 'approved', 'updatedAt']);
+        allow delete: if isValidId(transactionId) && isWorkspaceTenant(tenantId) && (hasPerm('transactions', 'delete') || hasPerm('sales', 'delete') || hasPerm('opex', 'delete') || hasPerm('capex', 'delete') || hasPerm('payroll', 'delete'));
+      }
+
+      match /sales/{saleId} {
+        allow get: if isValidId(saleId) && ((isWorkspaceTenant(tenantId) && (hasPerm('sales', 'view') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('sales', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(saleId) && isWorkspaceTenant(tenantId) && (hasPerm('sales', 'create') || hasPerm('transactions', 'create')) && isValidSale(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(saleId) && isWorkspaceTenant(tenantId) && (hasPerm('sales', 'edit') || hasPerm('transactions', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidSale(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'buyerType', 'productOwner', 'customerName', 'productName', 'volumeKg', 'pricePerKg', 'total', 'paidAmount', 'paymentStatus', 'paymentMethod', 'isTiramoRevenue', 'isConsignment', 'isFree', 'cycleId', 'updatedAt']);
+        allow delete: if isValidId(saleId) && isWorkspaceTenant(tenantId) && (hasPerm('sales', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+      }
+
+      match /invoices/{invoiceId} {
+        allow get: if isValidId(invoiceId) && ((isWorkspaceTenant(tenantId) && (hasPerm('invoices', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('invoices', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'))) || isDefaultSuperAdmin();
+        allow create: if isValidId(invoiceId) && isWorkspaceTenant(tenantId) && hasPerm('invoices', 'create') && isValidInvoice(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(invoiceId) && isWorkspaceTenant(tenantId) && (hasPerm('invoices', 'edit') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete')) && isValidInvoice(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['invoiceDate', 'dueDate', 'periodStart', 'periodEnd', 'transactionId', 'transactionIds', 'customerName', 'customerAddress', 'customerWhatsapp', 'items', 'total', 'paidAmount', 'notes', 'paymentMethod', 'bankInfo', 'status', 'updatedAt']);
+        allow delete: if isValidId(invoiceId) && isWorkspaceTenant(tenantId) && hasPerm('invoices', 'delete');
+      }
+
+      match /production/{productionId} {
+        allow get: if isValidId(productionId) && ((isWorkspaceTenant(tenantId) && hasPerm('production', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('production', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(productionId) && isWorkspaceTenant(tenantId) && hasPerm('production', 'create') && isValidProduction(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(productionId) && isWorkspaceTenant(tenantId) && hasPerm('production', 'edit') && isValidProduction(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'cycleId', 'harvestKg', 'soldKg', 'freeKg', 'baglogCount', 'notes', 'updatedAt']);
+        allow delete: if isValidId(productionId) && isWorkspaceTenant(tenantId) && hasPerm('production', 'delete');
+      }
+
+      match /baglogs/{baglogId} {
+        allow get: if isValidId(baglogId) && ((isWorkspaceTenant(tenantId) && hasPerm('production', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('production', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(baglogId) && isWorkspaceTenant(tenantId) && hasPerm('production', 'create') && isValidBaglog(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(baglogId) && isWorkspaceTenant(tenantId) && hasPerm('production', 'edit') && isValidBaglog(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['batchCode', 'cycleId', 'quantity', 'weightPerBaglogKg', 'potentialHarvestKg', 'entryDate', 'status', 'updatedAt']);
+        allow delete: if isValidId(baglogId) && isWorkspaceTenant(tenantId) && hasPerm('production', 'delete');
+      }
+
+      match /attendance/{attendanceId} {
+        allow get: if isValidId(attendanceId) && ((isWorkspaceTenant(tenantId) && hasPerm('payroll', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('payroll', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(attendanceId) && isWorkspaceTenant(tenantId) && hasPerm('payroll', 'create') && isValidAttendance(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(attendanceId) && isWorkspaceTenant(tenantId) && hasPerm('payroll', 'edit') && isValidAttendance(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'workerId', 'workerName', 'workDays', 'harvestKg', 'wageScheme', 'rate', 'kgForWage', 'totalWage', 'cycleId', 'notes', 'updatedAt']);
+        allow delete: if isValidId(attendanceId) && isWorkspaceTenant(tenantId) && hasPerm('payroll', 'delete');
+      }
+
+      match /payroll/{payrollId} {
+        allow get: if isValidId(payrollId) && ((isWorkspaceTenant(tenantId) && hasPerm('payroll', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('payroll', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(payrollId) && isWorkspaceTenant(tenantId) && hasPerm('payroll', 'create') && isValidPayroll(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(payrollId) && isWorkspaceTenant(tenantId) && hasPerm('payroll', 'edit') && isValidPayroll(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'workerId', 'workerName', 'amount', 'periodMonth', 'paymentMethod', 'notes', 'updatedAt']);
+        allow delete: if isValidId(payrollId) && isWorkspaceTenant(tenantId) && hasPerm('payroll', 'delete');
+      }
+
+      match /climateMonitoring/{climateId} {
+        allow get: if isValidId(climateId) && ((isWorkspaceTenant(tenantId) && hasPerm('climate', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('climate', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(climateId) && isWorkspaceTenant(tenantId) && hasPerm('climate', 'create') && isValidClimate(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(climateId) && isWorkspaceTenant(tenantId) && hasPerm('climate', 'edit') && isValidClimate(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'temp07', 'rh07', 'temp12', 'rh12', 'temp15', 'rh15', 'avgTemp', 'avgRh', 'tempStatus', 'rhStatus', 'warning', 'cycleId', 'updatedAt']);
+        allow delete: if isValidId(climateId) && isWorkspaceTenant(tenantId) && hasPerm('climate', 'delete');
+      }
+
+      match /accounts/{accountId} {
+        allow get: if isValidId(accountId) && ((isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('masterData', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('masterData', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin();
+        allow create: if isValidId(accountId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidAccount(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(accountId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidAccount(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'type', 'normalBalance', 'active', 'updatedAt']);
+        allow delete: if isValidId(accountId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'delete');
+      }
+
+      match /journalEntries/{journalEntryId} {
+        allow get: if isValidId(journalEntryId) && ((isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'))) || isDefaultSuperAdmin();
+        allow create: if isValidId(journalEntryId) && isWorkspaceTenant(tenantId) && (hasPerm('journal', 'create') || hasPerm('transactions', 'create') || hasPerm('transactions', 'edit') || hasPerm('sales', 'create') || hasPerm('sales', 'edit') || hasPerm('opex', 'create') || hasPerm('opex', 'edit') || hasPerm('capex', 'create') || hasPerm('capex', 'edit') || hasPerm('payroll', 'create') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidJournalEntry(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(journalEntryId) && isWorkspaceTenant(tenantId) && (hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit') || hasPerm('sales', 'delete') || hasPerm('sales', 'edit') || hasPerm('opex', 'delete') || hasPerm('opex', 'edit') || hasPerm('capex', 'delete') || hasPerm('capex', 'edit') || hasPerm('payroll', 'delete') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+      }
+
+      match /journalLines/{journalLineId} {
+        allow get: if isValidId(journalLineId) && ((isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'))) || isDefaultSuperAdmin();
+        allow create: if isValidId(journalLineId) && isWorkspaceTenant(tenantId) && (hasPerm('journal', 'create') || hasPerm('transactions', 'create') || hasPerm('transactions', 'edit') || hasPerm('sales', 'create') || hasPerm('sales', 'edit') || hasPerm('opex', 'create') || hasPerm('opex', 'edit') || hasPerm('capex', 'create') || hasPerm('capex', 'edit') || hasPerm('payroll', 'create') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidJournalLine(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(journalLineId) && isWorkspaceTenant(tenantId) && (hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit') || hasPerm('sales', 'delete') || hasPerm('sales', 'edit') || hasPerm('opex', 'delete') || hasPerm('opex', 'edit') || hasPerm('capex', 'delete') || hasPerm('capex', 'edit') || hasPerm('payroll', 'delete') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+      }
+
+      match /opex/{opexId} {
+        allow get: if isValidId(opexId) && ((isWorkspaceTenant(tenantId) && hasPerm('opex', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('opex', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(opexId) && isWorkspaceTenant(tenantId) && (hasPerm('opex', 'create') || hasPerm('transactions', 'create')) && isValidOpex(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(opexId) && isWorkspaceTenant(tenantId) && (hasPerm('opex', 'edit') || hasPerm('transactions', 'edit')) && isValidOpex(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'category', 'item', 'description', 'quantity', 'unit', 'unitPrice', 'total', 'ownerBearer', 'allocationScheme', 'cycleId', 'updatedAt']);
+        allow delete: if isValidId(opexId) && isWorkspaceTenant(tenantId) && (hasPerm('opex', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+      }
+
+      match /capex/{capexId} {
+        allow get: if isValidId(capexId) && ((isWorkspaceTenant(tenantId) && hasPerm('capex', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('capex', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(capexId) && isWorkspaceTenant(tenantId) && (hasPerm('capex', 'create') || hasPerm('transactions', 'create')) && isValidCapex(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(capexId) && isWorkspaceTenant(tenantId) && (hasPerm('capex', 'edit') || hasPerm('transactions', 'edit')) && isValidCapex(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'category', 'assetName', 'quantity', 'unit', 'unitPrice', 'total', 'usefulLifeMonths', 'monthlyDepreciation', 'allocationScheme', 'cycleId', 'updatedAt']);
+        allow delete: if isValidId(capexId) && isWorkspaceTenant(tenantId) && (hasPerm('capex', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+      }
+
+      match /assets/{assetId} {
+        allow get: if isValidId(assetId) && ((isWorkspaceTenant(tenantId) && hasPerm('capex', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('capex', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(assetId) && isWorkspaceTenant(tenantId) && (hasPerm('capex', 'create') || hasPerm('transactions', 'create')) && isValidAsset(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(assetId) && isWorkspaceTenant(tenantId) && (hasPerm('capex', 'edit') || hasPerm('transactions', 'edit')) && isValidAsset(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['assetName', 'category', 'acquisitionDate', 'acquisitionCost', 'usefulLifeMonths', 'monthlyDepreciation', 'active', 'updatedAt']);
+        allow delete: if isValidId(assetId) && isWorkspaceTenant(tenantId) && (hasPerm('capex', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+      }
+
+      match /investors/{investorId} {
+        allow get: if isValidId(investorId) && ((isWorkspaceTenant(tenantId) && (hasPerm('profitSharing', 'view') || hasPerm('masterData', 'view'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('profitSharing', 'view') || hasPerm('masterData', 'view'))) || isDefaultSuperAdmin();
+        allow create: if isValidId(investorId) && isWorkspaceTenant(tenantId) && (hasPerm('profitSharing', 'create') || hasPerm('masterData', 'create')) && isValidInvestor(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(investorId) && isWorkspaceTenant(tenantId) && (hasPerm('profitSharing', 'edit') || hasPerm('masterData', 'edit')) && isValidInvestor(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'agreedCapital', 'actualCapital', 'ownershipPct', 'baglogCount', 'opexWeightPct', 'capexWeightPct', 'effectiveDate', 'active', 'updatedAt']);
+        allow delete: if isValidId(investorId) && isWorkspaceTenant(tenantId) && (hasPerm('profitSharing', 'delete') || hasPerm('masterData', 'delete'));
+      }
+
+      match /investorCapital/{capitalId} {
+        allow get: if isValidId(capitalId) && ((isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(capitalId) && isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'create') && isValidInvestorCapitalLog(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
+        allow update: if isValidId(capitalId) && isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'edit') && isValidInvestorCapitalLog(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['investorId', 'investorName', 'date', 'changeType', 'amount', 'transactionId', 'notes']);
+        allow delete: if isValidId(capitalId) && isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'delete');
+      }
+
+      match /profitSharing/{profitSharingId} {
+        allow get: if isValidId(profitSharingId) && ((isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(profitSharingId) && isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'create') && isValidProfitSnapshot(incoming()) &&
+          incoming().createdAt == request.time;
+        allow update: if isValidId(profitSharingId) && isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'edit') && isValidProfitSnapshot(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['agreedNetProfit', 'zakatAmount', 'profitAfterZakat', 'investorSharePct', 'managementSharePct', 'investorShare', 'managementShare', 'anjarShare', 'mulkanShare', 'investorDistributions', 'notes']);
+        allow delete: if isValidId(profitSharingId) && isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'delete');
+      }
+
+      match /profitSharingSnapshots/{snapshotId} {
+        allow get: if isValidId(snapshotId) && ((isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(snapshotId) && isWorkspaceTenant(tenantId) && hasPerm('profitSharing', 'approve') && isValidProfitSnapshot(incoming()) &&
+          incoming().finalizedBy == request.auth.uid && incoming().finalizedAt == request.time && incoming().createdAt == request.time;
+        allow update: if isValidId(snapshotId) && isWorkspaceTenant(tenantId) && (hasPerm('profitSharing', 'edit') || hasPerm('profitSharing', 'approve')) && isValidProfitSnapshot(incoming()) &&
+          incoming().finalizedBy == existing().finalizedBy && incoming().finalizedAt == existing().finalizedAt && incoming().createdAt == existing().createdAt &&
+          incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['cycleId', 'cycleName', 'startDate', 'cutoffDate', 'cycleMonths', 'includeOpex', 'includeCapex', 'includeZakat', 'investorSharePct', 'managementSharePct', 'anjarSharePct', 'mulkanSharePct', 'revenueTiramo', 'opexCycle', 'capexCycle', 'totalCost', 'netProfit', 'agreedNetProfit', 'zakatRate', 'zakatAmount', 'profitAfterZakat', 'investorShare', 'managementShare', 'anjarShare', 'mulkanShare', 'investorDistributions', 'notes', 'updatedBy', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /profitSimulations/{simulationId} {
+        allow get: if isValidId(simulationId) && ((isWorkspaceTenant(tenantId) && hasPerm('simulation', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('simulation', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(simulationId) && isWorkspaceTenant(tenantId) && hasPerm('simulation', 'create') && isValidSimulation(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(simulationId) && isWorkspaceTenant(tenantId) && hasPerm('simulation', 'edit') && isValidSimulation(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseCycleId', 'cycles', 'updatedAt']);
+        allow delete: if isValidId(simulationId) && isWorkspaceTenant(tenantId) && hasPerm('simulation', 'delete');
+      }
+
+      match /customers/{customerId} {
+        allow get: if isValidId(customerId) && ((isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'view') || hasPerm('sales', 'view') || hasPerm('invoices', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'view') || hasPerm('sales', 'view') || hasPerm('invoices', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin();
+        allow create: if isValidId(customerId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'create') && isValidMasterData(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(customerId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+        allow delete: if isValidId(customerId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'delete');
+      }
+
+      match /vendors/{vendorId} {
+        allow get: if isValidId(vendorId) && ((isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'view') || hasPerm('opex', 'view') || hasPerm('capex', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'view') || hasPerm('opex', 'view') || hasPerm('capex', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin();
+        allow create: if isValidId(vendorId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'create') && isValidMasterData(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(vendorId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+        allow delete: if isValidId(vendorId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'delete');
+      }
+
+      match /products/{productId} {
+        allow get: if isValidId(productId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
+        allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
+        allow create: if isValidId(productId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidMasterData(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(productId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+        allow delete: if isValidId(productId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'delete');
+      }
+
+      match /masterData/{masterDataId} {
+        allow get: if isValidId(masterDataId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
+        allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
+        allow create: if isValidId(masterDataId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidMasterData(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(masterDataId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+        allow delete: if isValidId(masterDataId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'delete');
+      }
+
+      match /productionCycles/{cycleId} {
+        allow get: if isValidId(cycleId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
+        allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
+        allow create: if isValidId(cycleId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidMasterData(incoming()) &&
+          incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(cycleId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+          incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+        allow delete: if isValidId(cycleId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'delete');
+      }
+
+      match /reconciliation/{reconciliationId} {
+        allow get: if isValidId(reconciliationId) && ((isWorkspaceTenant(tenantId) && hasPerm('reconciliation', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('reconciliation', 'view')) || isDefaultSuperAdmin();
+        allow create, update: if isValidId(reconciliationId) && isWorkspaceTenant(tenantId) && hasPerm('reconciliation', 'edit') && isValidReconciliation(incoming()) &&
+          incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+        allow delete: if isValidId(reconciliationId) && isWorkspaceTenant(tenantId) && hasPerm('reconciliation', 'delete');
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(logId) && ((isWorkspaceTenant(tenantId) && hasPerm('auditLogs', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('auditLogs', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(logId) && isSignedIn() && isValidAuditLog(incoming()) &&
+          incoming().actorUid == request.auth.uid && (
+            isWorkspaceTenant(tenantId) ||
+            (existsAfter(userDocPath(request.auth.uid)) &&
+             getAfter(userDocPath(request.auth.uid)).data.status == 'active' &&
+             docTenant(getAfter(userDocPath(request.auth.uid)).data) == tenantId)
+          );
+        allow update, delete: if false;
+      }
+
+      match /appSettings/{settingId} {
+        allow get: if isValidId(settingId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
+        allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
+        allow create: if isValidId(settingId) && isWorkspaceTenant(tenantId) && (hasPerm('settings', 'edit') || hasPerm('masterData', 'edit') || isWorkspaceOwner(tenantId)) && isValidAppSetting(incoming()) &&
+          incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+        allow update: if isValidId(settingId) && isWorkspaceTenant(tenantId) && (hasPerm('settings', 'edit') || hasPerm('masterData', 'edit') || isWorkspaceOwner(tenantId)) && isValidAppSetting(incoming()) &&
+          incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      match /importJobs/{jobId} {
+        allow get: if isValidId(jobId) && ((isWorkspaceTenant(tenantId) && hasPerm('auditLogs', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('auditLogs', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(jobId) && isWorkspaceTenant(tenantId) && isValidDataJob(incoming()) && incoming().createdBy == request.auth.uid;
+        allow update, delete: if false;
+      }
+
+      match /exportJobs/{jobId} {
+        allow get: if isValidId(jobId) && ((isWorkspaceTenant(tenantId) && hasPerm('auditLogs', 'view')) || isDefaultSuperAdmin());
+        allow list: if (isWorkspaceTenant(tenantId) && hasPerm('auditLogs', 'view')) || isDefaultSuperAdmin();
+        allow create: if isValidId(jobId) && isWorkspaceTenant(tenantId) && isValidDataJob(incoming()) && incoming().createdBy == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    // --- Default Workspace (Tiramo Farm) Root Collections ---
+    match /roles/{roleId} {
+      allow get: if isValidId(roleId) && isDefaultTenant();
+      allow list: if isDefaultTenant() && hasPerm('users', 'view');
+      allow create, update: if isValidId(roleId) && isDefaultSuperAdmin() && isValidRoleConfig(incoming()) && incoming().updatedBy == request.auth.uid;
+      allow delete: if isValidId(roleId) && isDefaultSuperAdmin();
+    }
+
+    match /roleChecklists/{checklistId} {
+      allow get, list: if isDefaultTenant();
+      allow create: if isValidId(checklistId) && isDefaultSuperAdmin() && isValidRoleChecklist(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(checklistId) && isDefaultTenant() && isValidRoleChecklist(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
+          isDefaultSuperAdmin() ||
+          (existing().role == userDoc().role &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['checked', 'checkedBy', 'checkedAt', 'updatedAt']))
+        );
+      allow delete: if isValidId(checklistId) && isDefaultSuperAdmin();
+    }
+
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isDefaultTenant() && (hasPerm('transactions', 'view') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+      allow list: if isDefaultTenant() && hasPerm('transactions', 'view');
+      allow create: if isValidId(transactionId) && isDefaultTenant() && (hasPerm('transactions', 'create') || hasPerm('sales', 'create') || hasPerm('opex', 'create') || hasPerm('capex', 'create') || hasPerm('payroll', 'create')) && isValidTransaction(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(transactionId) && isDefaultTenant() && (hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidTransaction(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
+          isDefaultSuperAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'trxType', 'category', 'ownerName', 'counterparty', 'buyerType', 'saleType', 'description', 'item', 'quantity', 'unit', 'unitPrice', 'total', 'paidAmount', 'paymentStatus', 'paymentMethod', 'notes', 'cycleId', 'debitAccountCode', 'creditAccountCode', 'validationStatus', 'approved', 'updatedAt'])
+        );
+      allow delete: if isValidId(transactionId) && isDefaultTenant() && (hasPerm('transactions', 'delete') || hasPerm('sales', 'delete') || hasPerm('opex', 'delete') || hasPerm('capex', 'delete') || hasPerm('payroll', 'delete'));
+    }
+
+    match /sales/{saleId} {
+      allow get: if isValidId(saleId) && isDefaultTenant() && (hasPerm('sales', 'view') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+      allow list: if isDefaultTenant() && hasPerm('sales', 'view');
+      allow create: if isValidId(saleId) && isDefaultTenant() && (hasPerm('sales', 'create') || hasPerm('transactions', 'create')) && isValidSale(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(saleId) && isDefaultTenant() && (hasPerm('sales', 'edit') || hasPerm('transactions', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidSale(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['date', 'buyerType', 'productOwner', 'customerName', 'productName', 'volumeKg', 'pricePerKg', 'total', 'paidAmount', 'paymentStatus', 'paymentMethod', 'isTiramoRevenue', 'isConsignment', 'isFree', 'cycleId', 'updatedAt']);
+      allow delete: if isValidId(saleId) && isDefaultTenant() && (hasPerm('sales', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+    }
+
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && isDefaultTenant() && (hasPerm('invoices', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'));
+      allow list: if isDefaultTenant() && (hasPerm('invoices', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'));
+      allow create: if isValidId(invoiceId) && isDefaultTenant() && hasPerm('invoices', 'create') && isValidInvoice(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(invoiceId) && isDefaultTenant() && (hasPerm('invoices', 'edit') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete')) && isValidInvoice(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['invoiceDate', 'dueDate', 'periodStart', 'periodEnd', 'transactionId', 'transactionIds', 'customerName', 'customerAddress', 'customerWhatsapp', 'items', 'total', 'paidAmount', 'notes', 'paymentMethod', 'bankInfo', 'status', 'updatedAt']);
+      allow delete: if isValidId(invoiceId) && isDefaultTenant() && hasPerm('invoices', 'delete');
+    }
+
+    match /production/{productionId} {
+      allow get: if isValidId(productionId) && isDefaultTenant() && hasPerm('production', 'view');
+      allow list: if isDefaultTenant() && hasPerm('production', 'view');
+      allow create: if isValidId(productionId) && isDefaultTenant() && hasPerm('production', 'create') && isValidProduction(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(productionId) && isDefaultTenant() && hasPerm('production', 'edit') && isValidProduction(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['date', 'cycleId', 'harvestKg', 'soldKg', 'freeKg', 'baglogCount', 'notes', 'updatedAt']);
+      allow delete: if isValidId(productionId) && isDefaultTenant() && hasPerm('production', 'delete');
+    }
+
+    match /baglogs/{baglogId} {
+      allow get: if isValidId(baglogId) && isDefaultTenant() && hasPerm('production', 'view');
+      allow list: if isDefaultTenant() && hasPerm('production', 'view');
+      allow create: if isValidId(baglogId) && isDefaultTenant() && hasPerm('production', 'create') && isValidBaglog(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(baglogId) && isDefaultTenant() && hasPerm('production', 'edit') && isValidBaglog(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['batchCode', 'cycleId', 'quantity', 'weightPerBaglogKg', 'potentialHarvestKg', 'entryDate', 'status', 'updatedAt']);
+      allow delete: if isValidId(baglogId) && isDefaultTenant() && hasPerm('production', 'delete');
+    }
+
+    match /attendance/{attendanceId} {
+      allow get: if isValidId(attendanceId) && isDefaultTenant() && hasPerm('payroll', 'view');
+      allow list: if isDefaultTenant() && hasPerm('payroll', 'view');
+      allow create: if isValidId(attendanceId) && isDefaultTenant() && hasPerm('payroll', 'create') && isValidAttendance(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(attendanceId) && isDefaultTenant() && hasPerm('payroll', 'edit') && isValidAttendance(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['date', 'workerId', 'workerName', 'workDays', 'harvestKg', 'wageScheme', 'rate', 'kgForWage', 'totalWage', 'cycleId', 'notes', 'updatedAt']);
+      allow delete: if isValidId(attendanceId) && isDefaultTenant() && hasPerm('payroll', 'delete');
+    }
+
+    match /payroll/{payrollId} {
+      allow get: if isValidId(payrollId) && isDefaultTenant() && hasPerm('payroll', 'view');
+      allow list: if isDefaultTenant() && hasPerm('payroll', 'view');
+      allow create: if isValidId(payrollId) && isDefaultTenant() && hasPerm('payroll', 'create') && isValidPayroll(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(payrollId) && isDefaultTenant() && hasPerm('payroll', 'edit') && isValidPayroll(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['date', 'workerId', 'workerName', 'amount', 'periodMonth', 'paymentMethod', 'notes', 'updatedAt']);
+      allow delete: if isValidId(payrollId) && isDefaultTenant() && hasPerm('payroll', 'delete');
+    }
+
+    match /climateMonitoring/{climateId} {
+      allow get: if isValidId(climateId) && isDefaultTenant() && hasPerm('climate', 'view');
+      allow list: if isDefaultTenant() && hasPerm('climate', 'view');
+      allow create: if isValidId(climateId) && isDefaultTenant() && hasPerm('climate', 'create') && isValidClimate(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(climateId) && isDefaultTenant() && hasPerm('climate', 'edit') && isValidClimate(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['date', 'temp07', 'rh07', 'temp12', 'rh12', 'temp15', 'rh15', 'avgTemp', 'avgRh', 'tempStatus', 'rhStatus', 'warning', 'cycleId', 'updatedAt']);
+      allow delete: if isValidId(climateId) && isDefaultTenant() && hasPerm('climate', 'delete');
+    }
+
+    match /accounts/{accountId} {
+      allow get: if isValidId(accountId) && isDefaultTenant() && (hasPerm('journal', 'view') || hasPerm('masterData', 'view') || hasPerm('transactions', 'view'));
+      allow list: if isDefaultTenant() && (hasPerm('journal', 'view') || hasPerm('masterData', 'view') || hasPerm('transactions', 'view'));
+      allow create: if isValidId(accountId) && isDefaultTenant() && hasPerm('masterData', 'create') && isValidAccount(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(accountId) && isDefaultTenant() && hasPerm('masterData', 'edit') && isValidAccount(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'type', 'normalBalance', 'active', 'updatedAt']);
+      allow delete: if isValidId(accountId) && isDefaultTenant() && hasPerm('masterData', 'delete');
+    }
+
+    match /journalEntries/{journalEntryId} {
+      allow get: if isValidId(journalEntryId) && isDefaultTenant() && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+      allow list: if isDefaultTenant() && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'));
+      allow create: if isValidId(journalEntryId) && isDefaultTenant() && (hasPerm('journal', 'create') || hasPerm('transactions', 'create') || hasPerm('transactions', 'edit') || hasPerm('sales', 'create') || hasPerm('sales', 'edit') || hasPerm('opex', 'create') || hasPerm('opex', 'edit') || hasPerm('capex', 'create') || hasPerm('capex', 'edit') || hasPerm('payroll', 'create') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidJournalEntry(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(journalEntryId) && isDefaultTenant() && (hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit') || hasPerm('sales', 'delete') || hasPerm('sales', 'edit') || hasPerm('opex', 'delete') || hasPerm('opex', 'edit') || hasPerm('capex', 'delete') || hasPerm('capex', 'edit') || hasPerm('payroll', 'delete') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+    }
+
+    match /journalLines/{journalLineId} {
+      allow get: if isValidId(journalLineId) && isDefaultTenant() && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+      allow list: if isDefaultTenant() && (hasPerm('journal', 'view') || hasPerm('transactions', 'edit') || hasPerm('sales', 'edit') || hasPerm('opex', 'edit') || hasPerm('capex', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit') || hasPerm('transactions', 'delete') || hasPerm('sales', 'delete'));
+      allow create: if isValidId(journalLineId) && isDefaultTenant() && (hasPerm('journal', 'create') || hasPerm('transactions', 'create') || hasPerm('transactions', 'edit') || hasPerm('sales', 'create') || hasPerm('sales', 'edit') || hasPerm('opex', 'create') || hasPerm('opex', 'edit') || hasPerm('capex', 'create') || hasPerm('capex', 'edit') || hasPerm('payroll', 'create') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit')) && isValidJournalLine(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(journalLineId) && isDefaultTenant() && (hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit') || hasPerm('sales', 'delete') || hasPerm('sales', 'edit') || hasPerm('opex', 'delete') || hasPerm('opex', 'edit') || hasPerm('capex', 'delete') || hasPerm('capex', 'edit') || hasPerm('payroll', 'delete') || hasPerm('payroll', 'edit') || hasPerm('invoices', 'create') || hasPerm('invoices', 'edit'));
+    }
+
+    match /opex/{opexId} {
+      allow get: if isValidId(opexId) && isDefaultTenant() && hasPerm('opex', 'view');
+      allow list: if isDefaultTenant() && hasPerm('opex', 'view');
+      allow create: if isValidId(opexId) && isDefaultTenant() && (hasPerm('opex', 'create') || hasPerm('transactions', 'create')) && isValidOpex(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(opexId) && isDefaultTenant() && (hasPerm('opex', 'edit') || hasPerm('transactions', 'edit')) && isValidOpex(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['date', 'category', 'item', 'description', 'quantity', 'unit', 'unitPrice', 'total', 'ownerBearer', 'allocationScheme', 'cycleId', 'updatedAt']);
+      allow delete: if isValidId(opexId) && isDefaultTenant() && (hasPerm('opex', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+    }
+
+    match /capex/{capexId} {
+      allow get: if isValidId(capexId) && isDefaultTenant() && hasPerm('capex', 'view');
+      allow list: if isDefaultTenant() && hasPerm('capex', 'view');
+      allow create: if isValidId(capexId) && isDefaultTenant() && (hasPerm('capex', 'create') || hasPerm('transactions', 'create')) && isValidCapex(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(capexId) && isDefaultTenant() && (hasPerm('capex', 'edit') || hasPerm('transactions', 'edit')) && isValidCapex(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['date', 'category', 'assetName', 'quantity', 'unit', 'unitPrice', 'total', 'usefulLifeMonths', 'monthlyDepreciation', 'allocationScheme', 'cycleId', 'updatedAt']);
+      allow delete: if isValidId(capexId) && isDefaultTenant() && (hasPerm('capex', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+    }
+
+    match /assets/{assetId} {
+      allow get: if isValidId(assetId) && isDefaultTenant() && hasPerm('capex', 'view');
+      allow list: if isDefaultTenant() && hasPerm('capex', 'view');
+      allow create: if isValidId(assetId) && isDefaultTenant() && (hasPerm('capex', 'create') || hasPerm('transactions', 'create')) && isValidAsset(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(assetId) && isDefaultTenant() && (hasPerm('capex', 'edit') || hasPerm('transactions', 'edit')) && isValidAsset(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['assetName', 'category', 'acquisitionDate', 'acquisitionCost', 'usefulLifeMonths', 'monthlyDepreciation', 'active', 'updatedAt']);
+      allow delete: if isValidId(assetId) && isDefaultTenant() && (hasPerm('capex', 'delete') || hasPerm('transactions', 'delete') || hasPerm('transactions', 'edit'));
+    }
+
+    match /investors/{investorId} {
+      allow get: if isValidId(investorId) && isDefaultTenant() && (hasPerm('profitSharing', 'view') || hasPerm('masterData', 'view'));
+      allow list: if isDefaultTenant() && (hasPerm('profitSharing', 'view') || hasPerm('masterData', 'view'));
+      allow create: if isValidId(investorId) && isDefaultTenant() && (hasPerm('profitSharing', 'create') || hasPerm('masterData', 'create')) && isValidInvestor(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(investorId) && isDefaultTenant() && (hasPerm('profitSharing', 'edit') || hasPerm('masterData', 'edit')) && isValidInvestor(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'agreedCapital', 'actualCapital', 'ownershipPct', 'baglogCount', 'opexWeightPct', 'capexWeightPct', 'effectiveDate', 'active', 'updatedAt']);
+      allow delete: if isValidId(investorId) && isDefaultTenant() && (hasPerm('profitSharing', 'delete') || hasPerm('masterData', 'delete'));
+    }
+
+    match /investorCapital/{capitalId} {
+      allow get: if isValidId(capitalId) && isDefaultTenant() && hasPerm('profitSharing', 'view');
+      allow list: if isDefaultTenant() && hasPerm('profitSharing', 'view');
+      allow create: if isValidId(capitalId) && isDefaultTenant() && hasPerm('profitSharing', 'create') && isValidInvestorCapitalLog(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
+      allow update: if isValidId(capitalId) && isDefaultTenant() && hasPerm('profitSharing', 'edit') && isValidInvestorCapitalLog(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['investorId', 'investorName', 'date', 'changeType', 'amount', 'transactionId', 'notes']);
+      allow delete: if isValidId(capitalId) && isDefaultTenant() && hasPerm('profitSharing', 'delete');
+    }
+
+    match /profitSharing/{profitSharingId} {
+      allow get: if isValidId(profitSharingId) && isDefaultTenant() && hasPerm('profitSharing', 'view');
+      allow list: if isDefaultTenant() && hasPerm('profitSharing', 'view');
+      allow create: if isValidId(profitSharingId) && isDefaultTenant() && hasPerm('profitSharing', 'create') && isValidProfitSnapshot(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(profitSharingId) && isDefaultTenant() && hasPerm('profitSharing', 'edit') && isValidProfitSnapshot(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['agreedNetProfit', 'zakatAmount', 'profitAfterZakat', 'investorSharePct', 'managementSharePct', 'investorShare', 'managementShare', 'anjarShare', 'mulkanShare', 'investorDistributions', 'notes']);
+      allow delete: if isValidId(profitSharingId) && isDefaultTenant() && hasPerm('profitSharing', 'delete');
+    }
+
+    match /profitSharingSnapshots/{snapshotId} {
+      allow get: if isValidId(snapshotId) && isDefaultTenant() && hasPerm('profitSharing', 'view');
+      allow list: if isDefaultTenant() && hasPerm('profitSharing', 'view');
+      allow create: if isValidId(snapshotId) && isDefaultTenant() && hasPerm('profitSharing', 'approve') && isValidProfitSnapshot(incoming()) &&
+        incoming().finalizedBy == request.auth.uid && incoming().finalizedAt == request.time && incoming().createdAt == request.time;
+      allow update: if isValidId(snapshotId) && isDefaultTenant() && (hasPerm('profitSharing', 'edit') || hasPerm('profitSharing', 'approve')) && isValidProfitSnapshot(incoming()) &&
+        incoming().finalizedBy == existing().finalizedBy && incoming().finalizedAt == existing().finalizedAt && incoming().createdAt == existing().createdAt &&
+        incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['cycleId', 'cycleName', 'startDate', 'cutoffDate', 'cycleMonths', 'includeOpex', 'includeCapex', 'includeZakat', 'investorSharePct', 'managementSharePct', 'anjarSharePct', 'mulkanSharePct', 'revenueTiramo', 'opexCycle', 'capexCycle', 'totalCost', 'netProfit', 'agreedNetProfit', 'zakatRate', 'zakatAmount', 'profitAfterZakat', 'investorShare', 'managementShare', 'anjarShare', 'mulkanShare', 'investorDistributions', 'notes', 'updatedBy', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /profitSimulations/{simulationId} {
+      allow get: if isValidId(simulationId) && isDefaultTenant() && hasPerm('simulation', 'view');
+      allow list: if isDefaultTenant() && hasPerm('simulation', 'view');
+      allow create: if isValidId(simulationId) && isDefaultTenant() && hasPerm('simulation', 'create') && isValidSimulation(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(simulationId) && isDefaultTenant() && hasPerm('simulation', 'edit') && isValidSimulation(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseCycleId', 'cycles', 'updatedAt']);
+      allow delete: if isValidId(simulationId) && isDefaultTenant() && hasPerm('simulation', 'delete');
+    }
+
+    match /customers/{customerId} {
+      allow get: if isValidId(customerId) && isDefaultTenant() && (hasPerm('masterData', 'view') || hasPerm('sales', 'view') || hasPerm('invoices', 'view') || hasPerm('transactions', 'view'));
+      allow list: if isDefaultTenant() && (hasPerm('masterData', 'view') || hasPerm('sales', 'view') || hasPerm('invoices', 'view') || hasPerm('transactions', 'view'));
+      allow create: if isValidId(customerId) && isDefaultTenant() && hasPerm('masterData', 'create') && isValidMasterData(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(customerId) && isDefaultTenant() && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+      allow delete: if isValidId(customerId) && isDefaultTenant() && hasPerm('masterData', 'delete');
+    }
+
+    match /vendors/{vendorId} {
+      allow get: if isValidId(vendorId) && isDefaultTenant() && (hasPerm('masterData', 'view') || hasPerm('opex', 'view') || hasPerm('capex', 'view') || hasPerm('transactions', 'view'));
+      allow list: if isDefaultTenant() && (hasPerm('masterData', 'view') || hasPerm('opex', 'view') || hasPerm('capex', 'view') || hasPerm('transactions', 'view'));
+      allow create: if isValidId(vendorId) && isDefaultTenant() && hasPerm('masterData', 'create') && isValidMasterData(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(vendorId) && isDefaultTenant() && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+      allow delete: if isValidId(vendorId) && isDefaultTenant() && hasPerm('masterData', 'delete');
+    }
+
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isDefaultTenant();
+      allow list: if isDefaultTenant();
+      allow create: if isValidId(productId) && isDefaultTenant() && hasPerm('masterData', 'create') && isValidMasterData(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(productId) && isDefaultTenant() && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+      allow delete: if isValidId(productId) && isDefaultTenant() && hasPerm('masterData', 'delete');
+    }
+
+    match /masterData/{masterDataId} {
+      allow get: if isValidId(masterDataId) && isDefaultTenant();
+      allow list: if isDefaultTenant();
+      allow create: if isValidId(masterDataId) && isDefaultTenant() && hasPerm('masterData', 'create') && isValidMasterData(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(masterDataId) && isDefaultTenant() && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+      allow delete: if isValidId(masterDataId) && isDefaultTenant() && hasPerm('masterData', 'delete');
+    }
+
+    match /productionCycles/{cycleId} {
+      allow get: if isValidId(cycleId) && isDefaultTenant();
+      allow list: if isDefaultTenant();
+      allow create: if isValidId(cycleId) && isDefaultTenant() && hasPerm('masterData', 'create') && isValidMasterData(incoming()) &&
+        incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(cycleId) && isDefaultTenant() && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
+        incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['group', 'code', 'label', 'value', 'numericValue', 'extra', 'active', 'updatedAt']);
+      allow delete: if isValidId(cycleId) && isDefaultTenant() && hasPerm('masterData', 'delete');
+    }
+
+    match /reconciliation/{reconciliationId} {
+      allow get: if isValidId(reconciliationId) && isDefaultTenant() && hasPerm('reconciliation', 'view');
+      allow list: if isDefaultTenant() && hasPerm('reconciliation', 'view');
+      allow create, update: if isValidId(reconciliationId) && isDefaultTenant() && hasPerm('reconciliation', 'edit') && isValidReconciliation(incoming()) &&
+        incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow delete: if isValidId(reconciliationId) && isDefaultTenant() && hasPerm('reconciliation', 'delete');
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isDefaultTenant() && hasPerm('auditLogs', 'view');
+      allow list: if isDefaultTenant() && hasPerm('auditLogs', 'view');
+      allow create: if isValidId(logId) && isSignedIn() && isValidAuditLog(incoming()) &&
+        incoming().actorUid == request.auth.uid && (
+          isDefaultTenant() ||
+          (existsAfter(userDocPath(request.auth.uid)) &&
+           getAfter(userDocPath(request.auth.uid)).data.status == 'active' &&
+           docTenant(getAfter(userDocPath(request.auth.uid)).data) == 'default') ||
+          (isVerifiedUser() && existsAfter(bootstrapPath()) && getAfter(bootstrapPath()).data.superAdminUid == request.auth.uid)
+        );
+      allow update, delete: if false;
+    }
+
+    match /appSettings/{settingId} {
+      allow get: if isValidId(settingId) && isDefaultTenant();
+      allow list: if isDefaultTenant();
+      allow create, update: if isValidId(settingId) && isDefaultTenant() && (hasPerm('settings', 'edit') || hasPerm('masterData', 'edit')) && isValidAppSetting(incoming()) &&
+        incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /importJobs/{jobId} {
+      allow get: if isValidId(jobId) && isDefaultTenant() && hasPerm('auditLogs', 'view');
+      allow list: if isDefaultTenant() && hasPerm('auditLogs', 'view');
+      allow create: if isValidId(jobId) && isDefaultTenant() && isValidDataJob(incoming()) && incoming().createdBy == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /exportJobs/{jobId} {
+      allow get: if isValidId(jobId) && isDefaultTenant() && hasPerm('auditLogs', 'view');
+      allow list: if isDefaultTenant() && hasPerm('auditLogs', 'view');
+      allow create: if isValidId(jobId) && isDefaultTenant() && isValidDataJob(incoming()) && incoming().createdBy == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}

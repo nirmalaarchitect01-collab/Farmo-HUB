@@ -1,0 +1,6 @@
+{
+  "name": "FARMO HUB — Tiramo Farm IMS",
+  "description": "Integrated Management System berbasis web untuk budidaya jamur Tiramo Farm: keuangan double-entry, transaksi, invoice, produksi & baglog, absensi & upah, monitoring kumbung, profit sharing dinamis, simulasi, statistik, audit & rekonsiliasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,374 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg-canvas: #f3f6f4;
+    --bg-surface: #ffffff;
+    --bg-subtle: #eaf0ec;
+    --border-hairline: #dce5de;
+    --text-primary: #10241c;
+    --text-secondary: #435c50;
+    --brand-primary: #6d9773;
+    --brand-forest: #0c3b2e;
+    --brand-gold: #bb8a52;
+    --glass-bg: rgba(255, 255, 255, 0.74);
+    --glass-bg-strong: rgba(255, 255, 255, 0.84);
+    --glass-border: rgba(255, 255, 255, 0.62);
+    --glass-outline: rgba(16, 36, 28, 0.09);
+    --glass-highlight: rgba(255, 255, 255, 0.72);
+  }
+
+  .dark {
+    --bg-canvas: #06110d;
+    --bg-surface: #0d1f18;
+    --bg-subtle: #122a21;
+    --border-hairline: #1e3d31;
+    --text-primary: #edf4ef;
+    --text-secondary: #a1bdb0;
+    --glass-bg: rgba(13, 31, 24, 0.76);
+    --glass-bg-strong: rgba(13, 31, 24, 0.88);
+    --glass-border: rgba(255, 255, 255, 0.12);
+    --glass-outline: rgba(255, 255, 255, 0.08);
+    --glass-highlight: rgba(255, 255, 255, 0.09);
+  }
+
+  html {
+    overscroll-behavior-y: bounce;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    font-family: "SF Pro Text", -apple-system, BlinkMacSystemFont, "SF Pro", "Plus Jakarta Sans", "DM Sans", system-ui, sans-serif;
+    letter-spacing: -0.011em;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overscroll-behavior-y: bounce;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  h1, h2, .font-display {
+    font-family: "SF Pro Display", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Plus Jakarta Sans", system-ui, sans-serif;
+    letter-spacing: -0.022em;
+  }
+
+  h3, h4 {
+    font-family: "SF Pro Display", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Plus Jakarta Sans", system-ui, sans-serif;
+    letter-spacing: -0.015em;
+  }
+
+  .tabular-nums {
+    font-family: "SF Pro Text", -apple-system, BlinkMacSystemFont, "SF Pro", "Plus Jakarta Sans", "DM Sans", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Universal iOS tactile spring press feedback (compositor-only) */
+  button:not(:disabled),
+  a[href],
+  [role="button"] {
+    transition:
+      transform 190ms cubic-bezier(0.22, 1.35, 0.36, 1),
+      background-color 160ms ease,
+      border-color 160ms ease,
+      opacity 150ms ease,
+      box-shadow 180ms ease;
+    will-change: transform;
+  }
+
+  button:not(:disabled):active,
+  [role="button"]:active {
+    transform: scale(0.96);
+  }
+}
+
+/* iOS Glassmorphism & Gaussian Blur Surfaces */
+.ios-glass-bar {
+  background-color: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(185%);
+  -webkit-backdrop-filter: blur(20px) saturate(185%);
+  box-shadow:
+    inset 0 1px 0 0 var(--glass-highlight),
+    0 6px 24px -12px rgba(12, 59, 46, 0.14);
+}
+
+.ios-glass-sheet {
+  background-color: var(--glass-bg-strong);
+  backdrop-filter: blur(24px) saturate(190%);
+  -webkit-backdrop-filter: blur(24px) saturate(190%);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 0 var(--glass-highlight),
+    0 24px 56px -14px rgba(7, 19, 15, 0.32),
+    0 0 0 1px var(--glass-outline);
+}
+
+.ios-glass-card {
+  background-color: var(--glass-bg);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  box-shadow:
+    inset 0 1px 0 0 var(--glass-highlight),
+    0 4px 18px -10px rgba(12, 59, 46, 0.12);
+}
+
+.ios-glass-sidebar {
+  background: linear-gradient(
+    180deg,
+    rgba(12, 59, 46, 0.9) 0%,
+    rgba(9, 44, 34, 0.94) 100%
+  );
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  box-shadow: inset -1px 0 0 0 rgba(255, 255, 255, 0.1);
+}
+
+.ios-glass-island {
+  background: rgba(11, 35, 27, 0.88);
+  backdrop-filter: blur(24px) saturate(195%);
+  -webkit-backdrop-filter: blur(24px) saturate(195%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.16),
+    0 18px 42px -12px rgba(4, 15, 11, 0.55);
+}
+
+.ios-elastic-scroll {
+  overscroll-behavior-y: bounce;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Dynamic user theme palette overrides */
+.bg-\[\#0C3B2E\] {
+  background-color: var(--brand-forest) !important;
+}
+.text-\[\#0C3B2E\] {
+  color: var(--brand-forest) !important;
+}
+.bg-\[\#6D9773\] {
+  background-color: var(--brand-primary) !important;
+}
+.text-\[\#6D9773\] {
+  color: var(--brand-primary) !important;
+}
+.bg-\[\#BB8A52\] {
+  background-color: var(--brand-gold) !important;
+}
+.text-\[\#BB8A52\] {
+  color: var(--brand-gold) !important;
+}
+.dark .dark\:bg-\[\#6D9773\] {
+  background-color: var(--brand-primary) !important;
+}
+.dark .dark\:text-\[\#6D9773\] {
+  color: var(--brand-primary) !important;
+}
+.focus\:ring-\[\#6D9773\]:focus {
+  --tw-ring-color: var(--brand-primary) !important;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}
+
+/* Official Google Sign-In Material Button */
+.gsi-material-button {
+  -moz-user-select: none;
+  -webkit-user-select: none;
+  -ms-user-select: none;
+  -webkit-appearance: none;
+  background-color: #ffffff;
+  background-image: none;
+  border: 1px solid #747775;
+  border-radius: 14px;
+  box-sizing: border-box;
+  color: #1f1f1f;
+  cursor: pointer;
+  font-family: "Roboto", "DM Sans", arial, sans-serif;
+  font-size: 14px;
+  height: 44px;
+  letter-spacing: 0.25px;
+  outline: none;
+  overflow: hidden;
+  padding: 0 16px;
+  position: relative;
+  text-align: center;
+  transition: background-color 0.218s, border-color 0.218s, box-shadow 0.218s, transform 0.2s cubic-bezier(0.22, 1.35, 0.36, 1);
+  vertical-align: middle;
+  white-space: nowrap;
+  width: auto;
+  max-width: 400px;
+  min-width: min-content;
+}
+.gsi-material-button .gsi-material-button-icon {
+  height: 20px;
+  margin-right: 12px;
+  min-width: 20px;
+  width: 20px;
+}
+.gsi-material-button .gsi-material-button-content-wrapper {
+  display: flex;
+  align-items: center;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  height: 100%;
+  justify-content: center;
+  position: relative;
+  width: 100%;
+}
+.gsi-material-button .gsi-material-button-contents {
+  flex-grow: 0;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: top;
+}
+.gsi-material-button .gsi-material-button-state {
+  transition: opacity 0.218s;
+  bottom: 0;
+  left: 0;
+  opacity: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+.gsi-material-button:disabled {
+  cursor: default;
+  background-color: #ffffff61;
+  border-color: #1f1f1f1f;
+}
+.gsi-material-button:not(:disabled):hover {
+  box-shadow: 0 1px 2px 0 rgba(60, 64, 67, 0.3), 0 1px 3px 1px rgba(60, 64, 67, 0.15);
+}
+.gsi-material-button:not(:disabled):hover .gsi-material-button-state {
+  background-color: #303030;
+  opacity: 0.08;
+}
+
+/* Splash Screen Logo Animations (compositor-only: transform + opacity) */
+@keyframes splashEmblemReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.82);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.025);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes splashRingExpand {
+  0% {
+    opacity: 0;
+    transform: scale(0.75) rotate(-6deg);
+  }
+  65% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0.5;
+    transform: scale(1.06) rotate(0deg);
+  }
+}
+
+@keyframes splashTextRise {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes splashBarSweep {
+  0% {
+    transform: scaleX(0);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+@keyframes splashHaloFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) scale(1.04);
+  }
+}
+
+.splash-emblem-reveal {
+  animation: splashEmblemReveal 680ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.splash-ring-expand {
+  animation: splashRingExpand 900ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+.splash-ring-outer {
+  animation: splashRingExpand 1100ms cubic-bezier(0.22, 1, 0.36, 1) 220ms both;
+}
+
+.splash-title-reveal {
+  animation: splashTextRise 620ms cubic-bezier(0.22, 1, 0.36, 1) 240ms both;
+}
+
+.splash-subtitle-reveal {
+  animation: splashTextRise 620ms cubic-bezier(0.22, 1, 0.36, 1) 380ms both;
+}
+
+.splash-bar-sweep {
+  animation: splashBarSweep 1150ms cubic-bezier(0.22, 1, 0.36, 1) 180ms both;
+}
+
+.splash-halo-float {
+  animation: splashHaloFloat 5s ease-in-out infinite;
+}
+
+.splash-halo-float-delayed {
+  animation: splashHaloFloat 6s ease-in-out 1s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:not(:disabled),
+  a[href],
+  [role="button"] {
+    transition: none !important;
+  }
+  button:not(:disabled):active,
+  [role="button"]:active {
+    transform: none !important;
+  }
+  .splash-emblem-reveal,
+  .splash-ring-expand,
+  .splash-ring-outer,
+  .splash-title-reveal,
+  .splash-subtitle-reveal,
+  .splash-bar-sweep,
+  .splash-halo-float,
+  .splash-halo-float-delayed {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}

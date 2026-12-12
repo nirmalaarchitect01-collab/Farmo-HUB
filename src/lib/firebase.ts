@@ -1,0 +1,195 @@
+import { initializeApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from 'firebase/firestore';
+import defaultFirebaseConfig from '../../firebase-applet-config.json';
+
+const resolvedFirebaseConfig = {
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || defaultFirebaseConfig.projectId,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || defaultFirebaseConfig.appId,
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || defaultFirebaseConfig.apiKey,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || defaultFirebaseConfig.authDomain,
+  storageBucket:
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || defaultFirebaseConfig.storageBucket,
+  messagingSenderId:
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || defaultFirebaseConfig.messagingSenderId,
+  measurementId:
+    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || defaultFirebaseConfig.measurementId,
+};
+
+export const firebaseProjectId = resolvedFirebaseConfig.projectId;
+
+const app = initializeApp(resolvedFirebaseConfig);
+const firestoreDbId =
+  import.meta.env.VITE_FIREBASE_DATABASE_ID ||
+  (defaultFirebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-2b80b433-bd03-41fe-a9e1-e6904a06328d';
+
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firestoreDbId
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalAutoDetectLongPolling: true,
+        },
+        firestoreDbId
+      );
+    } catch {
+      return getFirestore(app, firestoreDbId);
+    }
+  }
+}
+
+export const db = createFirestoreInstance();
+export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export interface ParsedFirebaseAuthError {
+  code: string;
+  isUnauthorizedDomain: boolean;
+  isPopupBlocked: boolean;
+  isPopupClosed: boolean;
+  message: string;
+}
+
+export function parseFirebaseAuthError(error: unknown): ParsedFirebaseAuthError {
+  const errObj = error as { code?: string; message?: string } | null;
+  const rawMessage = error instanceof Error ? error.message : String(error || 'Terjadi kesalahan autentikasi.');
+  const code = errObj?.code || (rawMessage.match(/auth\/[a-z0-9-]+/i)?.[0] ?? '');
+
+  if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
+    const hostname = typeof window !== 'undefined' ? window.location.hostname : 'domain-ini';
+    return {
+      code: 'auth/unauthorized-domain',
+      isUnauthorizedDomain: true,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: `Domain "${hostname}" belum terdaftar di Authorized Domains Firebase Authentication.`,
+    };
+  }
+
+  if (code === 'auth/popup-blocked') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: true,
+      isPopupClosed: false,
+      message: 'Pop-up login diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.',
+    };
+  }
+
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: true,
+      message: 'Jendela login Google ditutup sebelum proses masuk selesai.',
+    };
+  }
+
+  return {
+    code,
+    isUnauthorizedDomain: false,
+    isPopupBlocked: false,
+    isPopupClosed: false,
+    message: rawMessage,
+  };
+}
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export function isFirestoreUnavailableError(error: unknown): boolean {
+  const errObj = error as { code?: string; message?: string } | null;
+  const code = (errObj?.code || '').toLowerCase();
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    msg.includes('code=unavailable') ||
+    msg.includes('could not reach cloud firestore backend') ||
+    msg.includes('client is offline') ||
+    msg.includes('network error') ||
+    msg.includes('failed to get document because the client is offline')
+  );
+}
+
+export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.warn('Firestore sedang dalam mode offline sementara.');
+    }
+    return false;
+  }
+}
