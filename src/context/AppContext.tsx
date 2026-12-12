@@ -3,11 +3,15 @@ import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/aut
 import { collection, getDoc, getDocs, limit, orderBy, query, where } from 'firebase/firestore';
 import {
   auth,
+  clearDriveTokenCache,
+  connectGoogleDriveInMemory,
   db,
+  getCachedDriveSession,
   googleProvider,
   isFirestoreUnavailableError,
   testConnection,
 } from '../lib/firebase';
+import { buildMultiSheetExcelBuffer } from '../lib/excelPdf';
 import { setCachedAppBranding } from '../lib/branding';
 import { canManagePartnerSuperAdmins, canViewUsersModule, hasUserPermission } from '../lib/rbac';
 import { DEFAULT_APP_SETTINGS } from '../lib/defaultSeeds';
@@ -16,6 +20,7 @@ import {
   buildMasterDataIntegrationSnapshot,
   MasterDataIntegrationSnapshot,
 } from '../lib/masterIntegration';
+import { evaluateSubscriptionPeriod, SubscriptionEvaluation } from '../lib/subscription';
 import {
   DEFAULT_TENANT_ID,
   getEffectiveTenantId,
@@ -36,6 +41,16 @@ import {
   updateUserProfile,
   writeAuditLog,
 } from '../services/firestoreService';
+import {
+  deleteDriveFile,
+  downloadDriveJsonBackup,
+  DriveBackupFile,
+  ensureWorkspaceDriveFolder,
+  listWorkspaceDriveFiles,
+  restoreWorkspaceSnapshotToFirestore,
+  uploadMultipartFileToDrive,
+  WorkspaceDriveSnapshot,
+} from '../services/googleDriveService';
 import { LoginLookupType } from '../lib/authIdentifiers';
 import { applyThemeColors, DEFAULT_THEME_COLORS } from '../lib/theme';
 import {
@@ -99,6 +114,8 @@ interface AppContextValue {
   pendingInvite: UserInvite | null;
   pendingLoginLookup: LoginLookupRecord | null;
   lookupMismatchMessage: string | null;
+  inactiveReason: string | null;
+  subscriptionStatus: SubscriptionEvaluation;
   bootstrap: BootstrapConfig | null;
   dataLoading: boolean;
   themeMode: ThemeMode;
@@ -129,6 +146,26 @@ interface AppContextValue {
   declineInviteNow: () => Promise<void>;
   retryAuthConnection: () => Promise<void>;
   refreshAllData: () => Promise<void>;
+
+  // Personal Google Drive Backup & Restore (in-memory OAuth token only)
+  driveConnected: boolean;
+  driveEmail: string | null;
+  driveConnecting: boolean;
+  driveBusy: boolean;
+  driveFolderId: string | null;
+  driveFolderUrl: string | null;
+  driveFiles: DriveBackupFile[];
+  connectGoogleDrive: () => Promise<void>;
+  disconnectGoogleDrive: () => void;
+  refreshDriveFiles: () => Promise<void>;
+  saveJsonBackupToDrive: (overwriteFileId?: string) => Promise<DriveBackupFile>;
+  saveExcelBackupToDrive: () => Promise<DriveBackupFile>;
+  restoreFromDriveFile: (fileId: string) => Promise<{
+    restoredCount: number;
+    skippedCount: number;
+    restoredCollections: string[];
+  }>;
+  deleteFileFromDrive: (fileId: string) => Promise<void>;
 
   // Tiramo Farm Super Admin Partner Overview Mode
   partnerOverview: PartnerOverviewTarget | null;
@@ -214,12 +251,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     readStoredPendingLookup()
   );
   const [lookupMismatchMessage, setLookupMismatchMessage] = useState<string | null>(null);
+  const [inactiveReason, setInactiveReason] = useState<string | null>(null);
   const [bootstrap, setBootstrap] = useState<BootstrapConfig | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
 
   const [partnerOverview, setPartnerOverview] = useState<PartnerOverviewTarget | null>(null);
   const [workspacesList, setWorkspacesList] = useState<WorkspaceRecord[]>([]);
   const directLoginInFlightRef = useRef(false);
+
+  // Per-partner in-memory Google Drive state
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [driveEmail, setDriveEmail] = useState<string | null>(null);
+  const [driveConnecting, setDriveConnecting] = useState(false);
+  const [driveBusy, setDriveBusy] = useState(false);
+  const [driveFolderId, setDriveFolderId] = useState<string | null>(null);
+  const [driveFolderUrl, setDriveFolderUrl] = useState<string | null>(null);
+  const [driveFiles, setDriveFiles] = useState<DriveBackupFile[]>([]);
 
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('farmo_theme');
@@ -284,6 +331,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const effectiveSettings = useMemo(
     () => mergeMasterOperationalParamsIntoSettings(settings, masterData),
     [settings, masterData]
+  );
+
+  const subscriptionStatus = useMemo(
+    () =>
+      evaluateSubscriptionPeriod(
+        userAccount?.subscriptionStartDate,
+        userAccount?.subscriptionEndDate
+      ),
+    [userAccount?.subscriptionStartDate, userAccount?.subscriptionEndDate]
   );
 
   const masterIntegration = useMemo(
@@ -643,27 +699,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [userAccount, partnerOverview, loadAuthorizedCollections]);
 
+  const resetDriveState = useCallback(() => {
+    clearDriveTokenCache();
+    setDriveConnected(false);
+    setDriveEmail(null);
+    setDriveFolderId(null);
+    setDriveFolderUrl(null);
+    setDriveFiles([]);
+  }, []);
+
   const enterPartnerOverview = useCallback(
     async (target: PartnerOverviewTarget) => {
       if (!userAccount || userAccount.role !== 'Super Admin' || isIsolatedTenant(userAccount)) {
         return;
       }
+      resetDriveState();
       setPartnerOverview(target);
       await loadAuthorizedCollections(userAccount, target);
     },
-    [userAccount, loadAuthorizedCollections]
+    [userAccount, loadAuthorizedCollections, resetDriveState]
   );
 
   const exitPartnerOverview = useCallback(async () => {
     if (!userAccount) return;
+    resetDriveState();
     setPartnerOverview(null);
     await loadAuthorizedCollections(userAccount, null);
-  }, [userAccount, loadAuthorizedCollections]);
+  }, [userAccount, loadAuthorizedCollections, resetDriveState]);
 
   const runAuthResolution = useCallback(
     async (u: User) => {
       setAuthState('loading');
       setLookupMismatchMessage(null);
+      setInactiveReason(null);
       const activeLookup = readStoredPendingLookup();
       try {
         const res = await resolveAuthenticatedUser(u, activeLookup);
@@ -680,10 +748,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setAuthState('uninvited');
         } else if (res.state === 'inactive') {
           setUserAccount(res.userAccount || null);
+          setInactiveReason(res.inactiveReason || null);
           setAuthState('inactive');
         } else if (res.state === 'active' && res.userAccount) {
           writeStoredPendingLookup(null);
           setPendingLoginLookup(null);
+          setInactiveReason(null);
           setPartnerOverview(null);
           setUserAccount(res.userAccount);
           if (res.userAccount.themeMode) {
@@ -720,11 +790,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (u) => {
       setFirebaseUser(u);
       if (!u) {
+        resetDriveState();
         setUserAccount(null);
         setPendingInvite(null);
         setPartnerOverview(null);
         setWorkspacesList([]);
         setLookupMismatchMessage(null);
+        setInactiveReason(null);
         setAuthState('signed_out');
         return;
       }
@@ -734,7 +806,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await runAuthResolution(u);
     });
     return unsub;
-  }, [runAuthResolution]);
+  }, [runAuthResolution, resetDriveState]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -835,9 +907,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // ignore if already revoked
       }
     }
+    resetDriveState();
     writeStoredPendingLookup(null);
     setPendingLoginLookup(null);
     setLookupMismatchMessage(null);
+    setInactiveReason(null);
     setPartnerOverview(null);
     setWorkspacesList([]);
     await signOut(auth);
@@ -883,6 +957,394 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setThemeColors(updates.themeColors);
   };
 
+  const getActiveWorkspaceTitle = useCallback(() => {
+    return (
+      effectiveSettings.farmName ||
+      userAccount?.workspaceName ||
+      'Tiramo Farm'
+    );
+  }, [effectiveSettings.farmName, userAccount?.workspaceName]);
+
+  const requireDriveSession = useCallback(async () => {
+    if (partnerOverview) {
+      throw new Error('Operasi Google Drive dinonaktifkan saat mode Overview baca-saja.');
+    }
+    const { accessToken, email } = getCachedDriveSession();
+    if (!accessToken) {
+      resetDriveState();
+      throw new Error(
+        'Sesi Google Drive belum terhubung atau telah berakhir. Klik "Hubungkan Google Drive" terlebih dahulu.'
+      );
+    }
+    let folderId = driveFolderId;
+    if (!folderId) {
+      const folder = await ensureWorkspaceDriveFolder(accessToken, getActiveWorkspaceTitle());
+      folderId = folder.id;
+      setDriveFolderId(folder.id);
+      setDriveFolderUrl(folder.webViewLink || null);
+    }
+    return { accessToken, email, folderId };
+  }, [partnerOverview, driveFolderId, getActiveWorkspaceTitle, resetDriveState]);
+
+  const handleDriveError = useCallback(
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('telah berakhir') || msg.includes('(401)')) {
+        resetDriveState();
+      }
+    },
+    [resetDriveState]
+  );
+
+  const connectGoogleDrive = useCallback(async () => {
+    if (partnerOverview) {
+      throw new Error('Mode Overview hanya baca. Kembali ke workspace Anda untuk menghubungkan Drive.');
+    }
+    setDriveConnecting(true);
+    try {
+      const session = await connectGoogleDriveInMemory();
+      const folder = await ensureWorkspaceDriveFolder(
+        session.accessToken,
+        getActiveWorkspaceTitle()
+      );
+      const files = await listWorkspaceDriveFiles(session.accessToken, folder.id);
+      setDriveConnected(true);
+      setDriveEmail(session.email || null);
+      setDriveFolderId(folder.id);
+      setDriveFolderUrl(folder.webViewLink || null);
+      setDriveFiles(files);
+    } catch (err) {
+      handleDriveError(err);
+      throw err;
+    } finally {
+      setDriveConnecting(false);
+    }
+  }, [partnerOverview, getActiveWorkspaceTitle, handleDriveError]);
+
+  const disconnectGoogleDrive = useCallback(() => {
+    resetDriveState();
+  }, [resetDriveState]);
+
+  const refreshDriveFiles = useCallback(async () => {
+    setDriveBusy(true);
+    try {
+      const { accessToken, folderId } = await requireDriveSession();
+      const files = await listWorkspaceDriveFiles(accessToken, folderId);
+      setDriveFiles(files);
+    } catch (err) {
+      handleDriveError(err);
+      throw err;
+    } finally {
+      setDriveBusy(false);
+    }
+  }, [requireDriveSession, handleDriveError]);
+
+  const saveJsonBackupToDrive = useCallback(
+    async (overwriteFileId?: string): Promise<DriveBackupFile> => {
+      if (!userAccount) {
+        throw new Error('Sesi pengguna tidak aktif.');
+      }
+      setDriveBusy(true);
+      try {
+        const { accessToken, folderId } = await requireDriveSession();
+        const wsName = getActiveWorkspaceTitle();
+        const effTenantId = getEffectiveTenantId(userAccount);
+        const stripMeta = <T extends object>(arr: T[]) =>
+          arr.map((item) => ({ ...(item as Record<string, unknown>) }));
+
+        const snapshot: WorkspaceDriveSnapshot = {
+          app: 'FARMO HUB',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          tenantId: effTenantId,
+          workspaceName: wsName,
+          exportedBy: userAccount.displayName || userAccount.email || userAccount.uid,
+          settings: effectiveSettings,
+          collections: {
+            accounts: stripMeta(accounts),
+            masterData: stripMeta(masterData),
+            productionCycles: stripMeta(cycles),
+            products: stripMeta(products),
+            customers: stripMeta(customers),
+            vendors: stripMeta(vendors),
+            investors: stripMeta(investors),
+            transactions: stripMeta(transactions),
+            sales: stripMeta(sales),
+            invoices: stripMeta(invoices),
+            production: stripMeta(production),
+            baglogs: stripMeta(baglogs),
+            attendance: stripMeta(attendance),
+            payroll: stripMeta(payroll),
+            climateMonitoring: stripMeta(climate),
+            journalEntries: stripMeta(journalEntries),
+            journalLines: stripMeta(journalLines),
+            opex: stripMeta(opex),
+            capex: stripMeta(capex),
+            assets: stripMeta(assets),
+            investorCapital: stripMeta(investorCapital),
+            profitSharingSnapshots: stripMeta(profitSharingSnapshots),
+            profitSimulations: stripMeta(profitSimulations),
+            reconciliation: stripMeta(reconciliation),
+          },
+        };
+
+        const safeSlug = wsName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 32) || 'workspace';
+        const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+        const existingTarget = overwriteFileId
+          ? driveFiles.find((f) => f.id === overwriteFileId)
+          : undefined;
+        const fileName = existingTarget?.name || `FARMO_HUB_${safeSlug}_${stamp}.json`;
+
+        const uploaded = await uploadMultipartFileToDrive(accessToken, {
+          folderId,
+          fileName,
+          mimeType: 'application/json',
+          bodyBlob: new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' }),
+          existingFileId: overwriteFileId,
+        });
+        const files = await listWorkspaceDriveFiles(accessToken, folderId);
+        setDriveFiles(files);
+        await writeAuditLog({
+          user: userAccount,
+          actionType: overwriteFileId ? 'Perbarui Cadangan Drive' : 'Simpan Cadangan Drive',
+          module: 'settings',
+          targetId: uploaded.id,
+          afterSummary: `${uploaded.name} (${wsName})`,
+          description: `${overwriteFileId ? 'Memperbarui' : 'Menyimpan'} snapshot data workspace ke Google Drive (${uploaded.name}).`,
+        });
+        return uploaded;
+      } catch (err) {
+        handleDriveError(err);
+        throw err;
+      } finally {
+        setDriveBusy(false);
+      }
+    },
+    [
+      userAccount,
+      requireDriveSession,
+      getActiveWorkspaceTitle,
+      effectiveSettings,
+      accounts,
+      masterData,
+      cycles,
+      products,
+      customers,
+      vendors,
+      investors,
+      transactions,
+      sales,
+      invoices,
+      production,
+      baglogs,
+      attendance,
+      payroll,
+      climate,
+      journalEntries,
+      journalLines,
+      opex,
+      capex,
+      assets,
+      investorCapital,
+      profitSharingSnapshots,
+      profitSimulations,
+      reconciliation,
+      driveFiles,
+      handleDriveError,
+    ]
+  );
+
+  const saveExcelBackupToDrive = useCallback(async (): Promise<DriveBackupFile> => {
+    if (!userAccount) {
+      throw new Error('Sesi pengguna tidak aktif.');
+    }
+    setDriveBusy(true);
+    try {
+      const { accessToken, folderId } = await requireDriveSession();
+      const wsName = getActiveWorkspaceTitle();
+      const buffer = await buildMultiSheetExcelBuffer({
+        sheets: [
+          {
+            sheetName: 'Transaksi',
+            columns: [
+              { key: 'trxNumber', header: 'No Transaksi', width: 20 },
+              { key: 'date', header: 'Tanggal', width: 14 },
+              { key: 'trxType', header: 'Jenis', width: 18 },
+              { key: 'category', header: 'Kategori', width: 18 },
+              { key: 'counterparty', header: 'Pihak', width: 22 },
+              { key: 'description', header: 'Keterangan', width: 28 },
+              { key: 'total', header: 'Total', width: 18, isCurrency: true },
+              { key: 'paymentStatus', header: 'Status', width: 14 },
+              { key: 'cycleId', header: 'Siklus', width: 14 },
+            ],
+            rows: transactions as unknown as Record<string, unknown>[],
+          },
+          {
+            sheetName: 'Penjualan',
+            columns: [
+              { key: 'date', header: 'Tanggal', width: 14 },
+              { key: 'customerName', header: 'Pelanggan', width: 22 },
+              { key: 'productName', header: 'Produk', width: 20 },
+              { key: 'productOwner', header: 'Pemilik', width: 18 },
+              { key: 'volumeKg', header: 'Volume (KG)', width: 14, isNumber: true },
+              { key: 'total', header: 'Total', width: 18, isCurrency: true },
+              { key: 'paymentStatus', header: 'Status', width: 14 },
+            ],
+            rows: sales as unknown as Record<string, unknown>[],
+          },
+          {
+            sheetName: 'Produksi',
+            columns: [
+              { key: 'date', header: 'Tanggal', width: 14 },
+              { key: 'cycleId', header: 'Siklus', width: 14 },
+              { key: 'harvestKg', header: 'Panen (KG)', width: 14, isNumber: true },
+              { key: 'soldKg', header: 'Terjual (KG)', width: 14, isNumber: true },
+              { key: 'freeKg', header: 'Gratis (KG)', width: 14, isNumber: true },
+              { key: 'baglogCount', header: 'Baglog', width: 14, isNumber: true },
+              { key: 'notes', header: 'Catatan', width: 26 },
+            ],
+            rows: production as unknown as Record<string, unknown>[],
+          },
+          {
+            sheetName: 'OPEX',
+            columns: [
+              { key: 'date', header: 'Tanggal', width: 14 },
+              { key: 'category', header: 'Kategori', width: 18 },
+              { key: 'item', header: 'Item', width: 22 },
+              { key: 'total', header: 'Total', width: 18, isCurrency: true },
+              { key: 'allocationScheme', header: 'Alokasi', width: 16 },
+              { key: 'cycleId', header: 'Siklus', width: 14 },
+            ],
+            rows: opex as unknown as Record<string, unknown>[],
+          },
+          {
+            sheetName: 'CAPEX',
+            columns: [
+              { key: 'date', header: 'Tanggal', width: 14 },
+              { key: 'category', header: 'Kategori', width: 18 },
+              { key: 'assetName', header: 'Nama Aset', width: 22 },
+              { key: 'total', header: 'Nilai Perolehan', width: 18, isCurrency: true },
+              { key: 'usefulLifeMonths', header: 'Umur (Bln)', width: 12, isNumber: true },
+              { key: 'monthlyDepreciation', header: 'Penyusutan/Bln', width: 18, isCurrency: true },
+            ],
+            rows: capex as unknown as Record<string, unknown>[],
+          },
+          {
+            sheetName: 'Investor',
+            columns: [
+              { key: 'name', header: 'Nama Investor', width: 24 },
+              { key: 'agreedCapital', header: 'Modal Disepakati', width: 18, isCurrency: true },
+              { key: 'actualCapital', header: 'Modal Aktual', width: 18, isCurrency: true },
+              { key: 'ownershipPct', header: 'Porsi (%)', width: 12, isNumber: true },
+              { key: 'baglogCount', header: 'Jumlah Baglog', width: 14, isNumber: true },
+            ],
+            rows: investors as unknown as Record<string, unknown>[],
+          },
+        ],
+      });
+
+      const safeSlug = wsName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 32) || 'workspace';
+      const stamp = new Date().toISOString().slice(0, 10);
+      const fileName = `Laporan_${safeSlug}_${stamp}.xlsx`;
+      const mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+      const uploaded = await uploadMultipartFileToDrive(accessToken, {
+        folderId,
+        fileName,
+        mimeType,
+        bodyBlob: new Blob([buffer], { type: mimeType }),
+      });
+      const files = await listWorkspaceDriveFiles(accessToken, folderId);
+      setDriveFiles(files);
+      await writeAuditLog({
+        user: userAccount,
+        actionType: 'Ekspor Excel ke Drive',
+        module: 'settings',
+        targetId: uploaded.id,
+        afterSummary: `${uploaded.name} (${wsName})`,
+        description: `Menyimpan laporan Excel multi-sheet ke Google Drive pribadi (${uploaded.name}).`,
+      });
+      return uploaded;
+    } catch (err) {
+      handleDriveError(err);
+      throw err;
+    } finally {
+      setDriveBusy(false);
+    }
+  }, [
+    userAccount,
+    requireDriveSession,
+    getActiveWorkspaceTitle,
+    transactions,
+    sales,
+    production,
+    opex,
+    capex,
+    investors,
+    handleDriveError,
+  ]);
+
+  const restoreFromDriveFile = useCallback(
+    async (fileId: string) => {
+      if (!userAccount) {
+        throw new Error('Sesi pengguna tidak aktif.');
+      }
+      setDriveBusy(true);
+      try {
+        const { accessToken } = await requireDriveSession();
+        const snapshot = await downloadDriveJsonBackup(accessToken, fileId);
+        const result = await restoreWorkspaceSnapshotToFirestore({
+          snapshot,
+          actor: userAccount,
+        });
+        await loadAuthorizedCollections(userAccount, null);
+        return result;
+      } catch (err) {
+        handleDriveError(err);
+        throw err;
+      } finally {
+        setDriveBusy(false);
+      }
+    },
+    [userAccount, requireDriveSession, loadAuthorizedCollections, handleDriveError]
+  );
+
+  const deleteFileFromDrive = useCallback(
+    async (fileId: string) => {
+      if (!userAccount) {
+        throw new Error('Sesi pengguna tidak aktif.');
+      }
+      setDriveBusy(true);
+      try {
+        const { accessToken, folderId } = await requireDriveSession();
+        await deleteDriveFile(accessToken, fileId);
+        const files = await listWorkspaceDriveFiles(accessToken, folderId);
+        setDriveFiles(files);
+        await writeAuditLog({
+          user: userAccount,
+          actionType: 'Hapus File Drive',
+          module: 'settings',
+          targetId: fileId,
+          description: `Menghapus file cadangan dari Google Drive pribadi (${fileId}).`,
+        });
+      } catch (err) {
+        handleDriveError(err);
+        throw err;
+      } finally {
+        setDriveBusy(false);
+      }
+    },
+    [userAccount, requireDriveSession, handleDriveError]
+  );
+
   return (
     <AppContext.Provider
       value={{
@@ -892,6 +1354,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         pendingInvite,
         pendingLoginLookup,
         lookupMismatchMessage,
+        inactiveReason,
+        subscriptionStatus,
         bootstrap,
         dataLoading,
         themeMode,
@@ -917,6 +1381,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         declineInviteNow,
         retryAuthConnection,
         refreshAllData,
+        driveConnected,
+        driveEmail,
+        driveConnecting,
+        driveBusy,
+        driveFolderId,
+        driveFolderUrl,
+        driveFiles,
+        connectGoogleDrive,
+        disconnectGoogleDrive,
+        refreshDriveFiles,
+        saveJsonBackupToDrive,
+        saveExcelBackupToDrive,
+        restoreFromDriveFile,
+        deleteFileFromDrive,
         partnerOverview,
         isOverviewReadOnly: Boolean(partnerOverview),
         workspacesList,

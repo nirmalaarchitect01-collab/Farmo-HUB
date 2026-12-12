@@ -55,6 +55,8 @@ export interface UserAccount {
   inviteId?: string;
   authMode?: 'google' | 'email_password' | 'direct_lookup';
   claimedLookupId?: string;
+  subscriptionStartDate?: string;
+  subscriptionEndDate?: string;
   permissions: PermissionMatrix;
   lastLoginAt?: unknown;
   createdAt?: unknown;
@@ -79,6 +81,8 @@ export interface UserInvite {
   invitedByTenantId?: string;
   restrictedToGrantedModules?: boolean;
   claimedLookupId?: string;
+  subscriptionStartDate?: string;
+  subscriptionEndDate?: string;
   permissions: PermissionMatrix;
   invitedByUid: string;
   createdAt?: unknown;
@@ -96,6 +100,8 @@ export interface LoginLookupRecord {
   status: 'active' | 'inactive' | 'claimed';
   emailRequired: boolean;
   emailHintMasked?: string;
+  subscriptionStartDate?: string;
+  subscriptionEndDate?: string;
   updatedBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -111,6 +117,8 @@ export interface WorkspaceRecord {
   partnerCode?: string;
   createdByUid: string;
   status: 'active' | 'inactive';
+  subscriptionStartDate?: string;
+  subscriptionEndDate?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

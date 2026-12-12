@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import {
   Building2,
+  Calendar,
   CheckSquare,
   Copy,
   Edit2,
@@ -34,6 +35,11 @@ import {
   normalizePartnerCode,
 } from '../lib/authIdentifiers';
 import { firebaseProjectId } from '../lib/firebase';
+import {
+  addMonthsToIsoDate,
+  evaluateSubscriptionPeriod,
+  getLocalIsoDate,
+} from '../lib/subscription';
 import { getEffectiveTenantId, isIsolatedTenant, tenantDoc } from '../lib/tenantDb';
 import {
   ALL_ACTIONS,
@@ -48,8 +54,10 @@ import {
   inviteOrUpdateUser,
   makeId,
   removeInvite,
+  removePartnerWorkspace,
   removeUserAccess,
   seedDefaultRoleChecklists,
+  togglePartnerWorkspaceStatus,
   updateExistingUserAccess,
   updateInviteAccess,
   writeAuditLog,
@@ -62,6 +70,7 @@ import {
   RoleName,
   UserAccount,
   UserInvite,
+  WorkspaceRecord,
 } from '../types/ims';
 import {
   ConfirmModal,
@@ -173,6 +182,8 @@ export function UserManagementView() {
     role: RoleName;
     workspaceMode: 'shared' | 'isolated';
     workspaceName: string;
+    subscriptionStartDate: string;
+    subscriptionEndDate: string;
     permissions: PermissionMatrix;
   }>(() => ({
     email: '',
@@ -183,6 +194,8 @@ export function UserManagementView() {
     role: 'Admin',
     workspaceMode: 'shared',
     workspaceName: '',
+    subscriptionStartDate: '',
+    subscriptionEndDate: '',
     permissions: getDefaultPermissionsForRole('Admin'),
   }));
 
@@ -239,6 +252,8 @@ export function UserManagementView() {
     role: RoleName;
     status: 'active' | 'inactive';
     workspaceName: string;
+    subscriptionStartDate: string;
+    subscriptionEndDate: string;
     permissions: PermissionMatrix;
   } | null>(null);
 
@@ -251,12 +266,15 @@ export function UserManagementView() {
     role: RoleName;
     status: 'active' | 'inactive' | 'claimed';
     workspaceName: string;
+    subscriptionStartDate: string;
+    subscriptionEndDate: string;
     permissions: PermissionMatrix;
   } | null>(null);
 
   // Delete Targets
   const [deleteUserTarget, setDeleteUserTarget] = useState<UserAccount | null>(null);
   const [deleteInviteTarget, setDeleteInviteTarget] = useState<UserInvite | null>(null);
+  const [deleteWorkspaceTarget, setDeleteWorkspaceTarget] = useState<WorkspaceRecord | null>(null);
 
   // Role Default Template Modal state
   const [roleTemplateOpen, setRoleTemplateOpen] = useState(false);
@@ -450,6 +468,8 @@ export function UserManagementView() {
     role: RoleName;
     workspaceName?: string;
     isIsolated?: boolean;
+    subscriptionStartDate?: string;
+    subscriptionEndDate?: string;
     permissions: PermissionMatrix;
   }) => {
     const allowedMods = ALL_MODULES.filter((m) => params.permissions[m.key]?.view).map((m) => `- ${m.label}`);
@@ -457,6 +477,12 @@ export function UserManagementView() {
     const workspaceLabel = params.isIsolated
       ? `Akun Super Admin Mitra: ${params.workspaceName || params.displayName}`
       : settings.farmName;
+    const subscriptionLine =
+      params.isIsolated && (params.subscriptionStartDate || params.subscriptionEndDate)
+        ? `Masa Berlangganan: ${params.subscriptionStartDate || 'Sekarang'} s.d. ${
+            params.subscriptionEndDate || 'Tanpa batas waktu'
+          }`
+        : '';
     const subject = `[${settings.farmName}] Informasi Akses ${
       params.isIsolated ? 'Super Admin Mitra' : `Akun (${params.role})`
     }`;
@@ -485,6 +511,7 @@ export function UserManagementView() {
       '',
       `Role yang diberikan: ${params.role}${params.isIsolated ? ' (Workspace Mitra Mandiri)' : ''}`,
       `Lingkup Data: ${workspaceLabel}`,
+      subscriptionLine,
       '',
       `Identitas Login Terdaftar:`,
       ...loginOptions,
@@ -528,6 +555,8 @@ export function UserManagementView() {
       role: 'Admin',
       workspaceMode: 'shared',
       workspaceName: '',
+      subscriptionStartDate: '',
+      subscriptionEndDate: '',
       permissions: getEffectiveRoleTemplate('Admin'),
     });
     setInviteOpen(true);
@@ -536,6 +565,7 @@ export function UserManagementView() {
   const handleOpenAddPartnerAdmin = () => {
     setShowInvitePassword(false);
     setEmailAuthGuideBanner(false);
+    const todayIso = getLocalIsoDate();
     setInviteForm({
       email: '',
       password: '',
@@ -545,6 +575,8 @@ export function UserManagementView() {
       role: 'Super Admin',
       workspaceMode: 'isolated',
       workspaceName: '',
+      subscriptionStartDate: todayIso,
+      subscriptionEndDate: addMonthsToIsoDate(todayIso, 1),
       permissions: createFullPermissions(),
     });
     setInviteOpen(true);
@@ -580,6 +612,15 @@ export function UserManagementView() {
       pushToast('warning', 'Nama Usaha / Workspace Mitra wajib diisi untuk Akun Super Admin Mitra.');
       return;
     }
+    if (
+      isPartnerInvite &&
+      inviteForm.subscriptionStartDate &&
+      inviteForm.subscriptionEndDate &&
+      inviteForm.subscriptionEndDate < inviteForm.subscriptionStartDate
+    ) {
+      pushToast('warning', 'Tanggal Berakhir Berlangganan tidak boleh lebih awal dari Tanggal Mulai.');
+      return;
+    }
     setSaving(true);
     setEmailAuthGuideBanner(false);
     try {
@@ -597,6 +638,8 @@ export function UserManagementView() {
           role: inviteForm.role,
           workspaceMode: isPartnerInvite ? 'isolated' : 'same',
           workspaceName: inviteForm.workspaceName.trim(),
+          subscriptionStartDate: isPartnerInvite ? inviteForm.subscriptionStartDate : '',
+          subscriptionEndDate: isPartnerInvite ? inviteForm.subscriptionEndDate : '',
           permissions: effectivePerms,
         },
         userAccount
@@ -634,6 +677,8 @@ export function UserManagementView() {
             role: inviteForm.role,
             workspaceName: inviteForm.workspaceName.trim(),
             isIsolated: isPartnerInvite,
+            subscriptionStartDate: isPartnerInvite ? inviteForm.subscriptionStartDate : undefined,
+            subscriptionEndDate: isPartnerInvite ? inviteForm.subscriptionEndDate : undefined,
             permissions: effectivePerms,
           })
         );
@@ -660,6 +705,8 @@ export function UserManagementView() {
       role: u.role,
       status: u.status,
       workspaceName: u.workspaceName || '',
+      subscriptionStartDate: u.subscriptionStartDate || '',
+      subscriptionEndDate: u.subscriptionEndDate || '',
       permissions: normalizePermissions(u.permissions, u.role),
     });
   };
@@ -669,6 +716,15 @@ export function UserManagementView() {
     if (!userAccount || !editUserTarget || !editUserForm) return;
     if (!canManageTargetUser(editUserTarget)) return;
     const isolated = isIsolatedTenant(editUserTarget);
+    if (
+      isolated &&
+      editUserForm.subscriptionStartDate &&
+      editUserForm.subscriptionEndDate &&
+      editUserForm.subscriptionEndDate < editUserForm.subscriptionStartDate
+    ) {
+      pushToast('warning', 'Tanggal Berakhir Berlangganan tidak boleh lebih awal dari Tanggal Mulai.');
+      return;
+    }
     setSaving(true);
     try {
       await updateExistingUserAccess(
@@ -680,11 +736,16 @@ export function UserManagementView() {
           role: editUserForm.role,
           status: editUserForm.status,
           workspaceName: isolated ? editUserForm.workspaceName : undefined,
+          subscriptionStartDate: isolated ? editUserForm.subscriptionStartDate : undefined,
+          subscriptionEndDate: isolated ? editUserForm.subscriptionEndDate : undefined,
           permissions: clampMatrixToActor(editUserForm.permissions),
         },
         userAccount
       );
-      pushToast('success', `Hak akses ${editUserTarget.email || editUserTarget.displayName} diperbarui.`);
+      const label =
+        formatLoginIdentityDisplay(editUserTarget.email, editUserTarget.username) ||
+        editUserTarget.displayName;
+      pushToast('success', `Hak akses ${label} diperbarui.`);
       setEditUserTarget(null);
       setEditUserForm(null);
       await refreshAllData();
@@ -712,13 +773,16 @@ export function UserManagementView() {
           role: u.role,
           status: nextStatus,
           workspaceName: isPartnerAdmin ? u.workspaceName : undefined,
+          subscriptionStartDate: isPartnerAdmin ? u.subscriptionStartDate : undefined,
+          subscriptionEndDate: isPartnerAdmin ? u.subscriptionEndDate : undefined,
           permissions: normalizePermissions(u.permissions, u.role),
         },
         userAccount
       );
+      const label = formatLoginIdentityDisplay(u.email, u.username) || u.displayName;
       pushToast(
         'success',
-        nextStatus === 'active' ? `Akun ${u.email} diaktifkan.` : `Akun ${u.email} dinonaktifkan.`
+        nextStatus === 'active' ? `Akun ${label} diaktifkan.` : `Akun ${label} dinonaktifkan.`
       );
       await refreshAllData();
     } catch (err) {
@@ -732,8 +796,11 @@ export function UserManagementView() {
     if (!userAccount || !deleteUserTarget || !canManageTargetUser(deleteUserTarget)) return;
     setSaving(true);
     try {
+      const label =
+        formatLoginIdentityDisplay(deleteUserTarget.email, deleteUserTarget.username) ||
+        deleteUserTarget.displayName;
       await removeUserAccess(deleteUserTarget, userAccount);
-      pushToast('success', `Akun pengguna ${deleteUserTarget.email} telah dihapus.`);
+      pushToast('success', `Akun pengguna ${label} telah dihapus.`);
       setDeleteUserTarget(null);
       await refreshAllData();
     } catch (err) {
@@ -752,6 +819,8 @@ export function UserManagementView() {
       role: inv.role,
       status: inv.status,
       workspaceName: inv.workspaceName || '',
+      subscriptionStartDate: inv.subscriptionStartDate || '',
+      subscriptionEndDate: inv.subscriptionEndDate || '',
       permissions: normalizePermissions(inv.permissions, inv.role),
     });
   };
@@ -761,6 +830,15 @@ export function UserManagementView() {
     if (!userAccount || !editInviteTarget || !editInviteForm) return;
     if (!canManageTargetInvite(editInviteTarget)) return;
     const isolated = isIsolatedTenant(editInviteTarget);
+    if (
+      isolated &&
+      editInviteForm.subscriptionStartDate &&
+      editInviteForm.subscriptionEndDate &&
+      editInviteForm.subscriptionEndDate < editInviteForm.subscriptionStartDate
+    ) {
+      pushToast('warning', 'Tanggal Berakhir Berlangganan tidak boleh lebih awal dari Tanggal Mulai.');
+      return;
+    }
     setSaving(true);
     try {
       await updateInviteAccess(
@@ -772,13 +850,15 @@ export function UserManagementView() {
           role: editInviteForm.role,
           status: editInviteForm.status,
           workspaceName: isolated ? editInviteForm.workspaceName : undefined,
+          subscriptionStartDate: isolated ? editInviteForm.subscriptionStartDate : undefined,
+          subscriptionEndDate: isolated ? editInviteForm.subscriptionEndDate : undefined,
           permissions: clampMatrixToActor(editInviteForm.permissions),
         },
         userAccount
       );
       pushToast(
         'success',
-        `Akses undangan ${editInviteTarget.email || editInviteForm.partnerCode || editInviteForm.phoneNumber || editInviteTarget.displayName} diperbarui.`
+        `Akses undangan ${formatLoginIdentityDisplay(editInviteTarget.email, editInviteTarget.username) || editInviteForm.partnerCode || editInviteForm.phoneNumber || editInviteTarget.displayName} diperbarui.`
       );
       setEditInviteTarget(null);
       setEditInviteForm(null);
@@ -794,12 +874,52 @@ export function UserManagementView() {
     if (!userAccount || !deleteInviteTarget || !canManageTargetInvite(deleteInviteTarget)) return;
     setSaving(true);
     try {
+      const label =
+        formatLoginIdentityDisplay(deleteInviteTarget.email, deleteInviteTarget.username) ||
+        deleteInviteTarget.partnerCode ||
+        deleteInviteTarget.phoneNumber ||
+        deleteInviteTarget.displayName;
       await removeInvite(deleteInviteTarget, userAccount);
-      pushToast('success', `Undangan ${deleteInviteTarget.email} berhasil dihapus.`);
+      pushToast('success', `Undangan ${label} berhasil dihapus.`);
       setDeleteInviteTarget(null);
       await refreshAllData();
     } catch (err) {
       pushToast('error', 'Gagal menghapus undangan', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleWorkspaceQuickStatus = async (ws: WorkspaceRecord) => {
+    if (!userAccount || !canManagePartnerAdmins) return;
+    setSaving(true);
+    const nextStatus = ws.status === 'active' ? 'inactive' : 'active';
+    try {
+      await togglePartnerWorkspaceStatus(ws, nextStatus, userAccount);
+      pushToast(
+        'success',
+        nextStatus === 'active'
+          ? `Workspace mitra "${ws.workspaceName}" diaktifkan.`
+          : `Workspace mitra "${ws.workspaceName}" dinonaktifkan.`
+      );
+      await refreshAllData();
+    } catch (err) {
+      pushToast('error', 'Gagal mengubah status workspace mitra', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRemoveWorkspace = async () => {
+    if (!userAccount || !deleteWorkspaceTarget || !canManagePartnerAdmins) return;
+    setSaving(true);
+    try {
+      await removePartnerWorkspace(deleteWorkspaceTarget, userAccount);
+      pushToast('success', `Workspace mitra "${deleteWorkspaceTarget.workspaceName}" telah dihapus.`);
+      setDeleteWorkspaceTarget(null);
+      await refreshAllData();
+    } catch (err) {
+      pushToast('error', 'Gagal menghapus workspace mitra', err instanceof Error ? err.message : undefined);
     } finally {
       setSaving(false);
     }
@@ -1091,6 +1211,86 @@ export function UserManagementView() {
     </div>
   );
 
+  const renderSubscriptionFields = (params: {
+    startDate: string;
+    endDate: string;
+    onChange: (nextStart: string, nextEnd: string) => void;
+  }) => {
+    const evalSub = evaluateSubscriptionPeriod(params.startDate, params.endDate);
+    return (
+      <div className="p-3.5 rounded-xl bg-[#F6F8F6] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[#10241C] dark:text-[#ECF3EE]">
+            <Calendar className="w-3.5 h-3.5 text-[#0C3B2E] dark:text-[#6D9773]" />
+            <span>Periode Langganan Otomatis (Aktif / Nonaktif)</span>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+              evalSub.isAccessAllowed
+                ? 'bg-[#EDF2EE] dark:bg-[#0D1F18] text-[#0C3B2E] dark:text-[#84B38B]'
+                : 'bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400'
+            }`}
+          >
+            {evalSub.label}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div>
+            <label className="block font-medium mb-1">Tanggal Mulai Berlangganan</label>
+            <input
+              type="date"
+              value={params.startDate}
+              onChange={(e) => params.onChange(e.target.value, params.endDate)}
+              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-medium mb-1">Tanggal Berakhir Berlangganan</label>
+            <input
+              type="date"
+              value={params.endDate}
+              onChange={(e) => params.onChange(params.startDate, e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] tabular-nums"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-[#4A6357] dark:text-[#98B4A6] mr-1">Durasi Cepat:</span>
+          {[
+            { label: '+1 Bln', months: 1 },
+            { label: '+3 Bln', months: 3 },
+            { label: '+6 Bln', months: 6 },
+            { label: '+1 Thn', months: 12 },
+          ].map((preset) => (
+            <button
+              key={preset.months}
+              type="button"
+              onClick={() => {
+                const base = params.startDate || getLocalIsoDate();
+                params.onChange(base, addMonthsToIsoDate(base, preset.months));
+              }}
+              className="px-2 py-1 rounded-lg bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] font-semibold hover:bg-[#EDF2EE] dark:hover:bg-[#1E3D31]/50"
+            >
+              {preset.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => params.onChange('', '')}
+            className="px-2 py-1 rounded-lg bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-[#4A6357] dark:text-[#98B4A6] font-medium hover:bg-[#EDF2EE] dark:hover:bg-[#1E3D31]/50"
+          >
+            Tanpa Batas
+          </button>
+        </div>
+        <p className="text-[10px] text-[#4A6357] dark:text-[#98B4A6]">
+          Sistem mengaktifkan akses mitra otomatis saat memasuki rentang tanggal ini dan menangguhkannya otomatis setelah tanggal berakhir lewat.
+        </p>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <div className={`grid grid-cols-1 gap-4 ${canManagePartnerAdmins ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'}`}>
@@ -1208,6 +1408,7 @@ export function UserManagementView() {
                       <tr>
                         <th className="px-3 py-2 text-left">Pengguna Mitra</th>
                         <th className="px-3 py-2 text-left">Workspace Mitra</th>
+                        <th className="px-3 py-2 text-left">Periode Langganan</th>
                         <th className="px-3 py-2 text-left">Hak Akses Modul</th>
                         <th className="px-3 py-2 text-left">Status Akses</th>
                         <th className="px-3 py-2 text-right">Aksi</th>
@@ -1216,7 +1417,12 @@ export function UserManagementView() {
                     <tbody className="divide-y divide-[#DCE5DE] dark:divide-[#1E3D31]">
                       {partnerUsersList.map((p) => {
                         const tid = getEffectiveTenantId(p);
-                        const isActive = p.status === 'active';
+                        const subEval = evaluateSubscriptionPeriod(
+                          p.subscriptionStartDate,
+                          p.subscriptionEndDate
+                        );
+                        const isManualActive = p.status === 'active';
+                        const isEffectiveActive = isManualActive && subEval.isAccessAllowed;
                         return (
                           <tr key={p.uid} className="hover:bg-[#F6F8F6] dark:hover:bg-[#122A21]/60">
                             <td className="px-3 py-2">
@@ -1255,6 +1461,28 @@ export function UserManagementView() {
                                 ID: {tid}
                               </p>
                             </td>
+                            <td className="px-3 py-2 space-y-1">
+                              {subEval.hasSubscriptionWindow ? (
+                                <>
+                                  <p className="text-[11px] tabular-nums text-[#10241C] dark:text-[#ECF3EE]">
+                                    {subEval.startDate || '-'} s.d. {subEval.endDate || '∞'}
+                                  </p>
+                                  <span
+                                    className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                      subEval.isAccessAllowed
+                                        ? 'bg-[#EDF2EE] dark:bg-[#122A21] text-[#0C3B2E] dark:text-[#84B38B]'
+                                        : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                                    }`}
+                                  >
+                                    {subEval.label}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-[11px] text-[#4A6357] dark:text-[#98B4A6]">
+                                  Tanpa Batas
+                                </span>
+                              )}
+                            </td>
                             <td className="px-3 py-2 text-[#4A6357] dark:text-[#98B4A6]">
                               {p.restrictedToGrantedModules
                                 ? `${countAllowedModules(normalizePermissions(p.permissions, p.role))}/${ALL_MODULES.length} modul`
@@ -1263,12 +1491,18 @@ export function UserManagementView() {
                             <td className="px-3 py-2">
                               <span
                                 className={`inline-block px-2 py-0.5 rounded-lg text-[11px] font-semibold ${
-                                  isActive
+                                  isEffectiveActive
                                     ? 'bg-[#EDF2EE] dark:bg-[#122A21] text-[#0C3B2E] dark:text-[#84B38B]'
                                     : 'bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-400'
                                 }`}
                               >
-                                {isActive ? 'Aktif' : 'Nonaktif'}
+                                {!isManualActive
+                                  ? 'Nonaktif (Manual)'
+                                  : subEval.state === 'expired'
+                                  ? 'Berakhir (Otomatis)'
+                                  : subEval.state === 'upcoming'
+                                  ? 'Belum Mulai'
+                                  : 'Aktif'}
                               </span>
                             </td>
                             <td className="px-3 py-2 text-right">
@@ -1334,7 +1568,12 @@ export function UserManagementView() {
                             !partnerUsersList.some((p) => getEffectiveTenantId(p) === ws.tenantId)
                         )
                         .map((ws) => {
-                          const wsActive = ws.status === 'active';
+                          const wsSubEval = evaluateSubscriptionPeriod(
+                            ws.subscriptionStartDate,
+                            ws.subscriptionEndDate
+                          );
+                          const wsManualActive = ws.status === 'active';
+                          const wsEffectiveActive = wsManualActive && wsSubEval.isAccessAllowed;
                           return (
                             <tr key={ws.tenantId} className="hover:bg-[#F6F8F6] dark:hover:bg-[#122A21]/60">
                               <td className="px-3 py-2">
@@ -1351,38 +1590,89 @@ export function UserManagementView() {
                                   ID: {ws.tenantId}
                                 </p>
                               </td>
+                              <td className="px-3 py-2 space-y-1">
+                                {wsSubEval.hasSubscriptionWindow ? (
+                                  <>
+                                    <p className="text-[11px] tabular-nums text-[#10241C] dark:text-[#ECF3EE]">
+                                      {wsSubEval.startDate || '-'} s.d. {wsSubEval.endDate || '∞'}
+                                    </p>
+                                    <span
+                                      className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                        wsSubEval.isAccessAllowed
+                                          ? 'bg-[#EDF2EE] dark:bg-[#122A21] text-[#0C3B2E] dark:text-[#84B38B]'
+                                          : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                                      }`}
+                                    >
+                                      {wsSubEval.label}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-[11px] text-[#4A6357] dark:text-[#98B4A6]">
+                                    Tanpa Batas
+                                  </span>
+                                )}
+                              </td>
                               <td className="px-3 py-2 text-[#4A6357] dark:text-[#98B4A6]">
                                 Undangan Terdaftar
                               </td>
                               <td className="px-3 py-2">
                                 <span
                                   className={`inline-block px-2 py-0.5 rounded-lg text-[11px] font-semibold ${
-                                    wsActive
+                                    wsEffectiveActive
                                       ? 'bg-[#EDF2EE] dark:bg-[#122A21] text-[#0C3B2E] dark:text-[#84B38B]'
                                       : 'bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-400'
                                   }`}
                                 >
-                                  {wsActive ? 'Aktif' : 'Nonaktif'}
+                                  {!wsManualActive
+                                    ? 'Nonaktif (Manual)'
+                                    : wsSubEval.state === 'expired'
+                                    ? 'Berakhir (Otomatis)'
+                                    : wsSubEval.state === 'upcoming'
+                                    ? 'Belum Mulai'
+                                    : 'Aktif'}
                                 </span>
                               </td>
                               <td className="px-3 py-2 text-right">
-                                {canInspectPartners && (
+                                <div className="inline-flex items-center justify-end gap-1">
+                                  {canInspectPartners && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void enterPartnerOverview({
+                                          tenantId: ws.tenantId,
+                                          workspaceName: ws.workspaceName,
+                                          partnerCode: ws.partnerCode,
+                                          status: ws.status,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] text-[11px] font-semibold hover:opacity-90 whitespace-nowrap"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                      Buka Overview
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      void enterPartnerOverview({
-                                        tenantId: ws.tenantId,
-                                        workspaceName: ws.workspaceName,
-                                        partnerCode: ws.partnerCode,
-                                        status: ws.status,
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] text-[11px] font-semibold hover:opacity-90 whitespace-nowrap"
+                                    disabled={saving}
+                                    onClick={() => handleToggleWorkspaceQuickStatus(ws)}
+                                    className="p-1.5 rounded-lg hover:bg-[#EDF2EE] dark:hover:bg-[#122A21] disabled:opacity-50"
+                                    title={wsManualActive ? 'Nonaktifkan Workspace Mitra' : 'Aktifkan Workspace Mitra'}
                                   >
-                                    <Eye className="w-3 h-3" />
-                                    Buka Overview
+                                    {wsManualActive ? (
+                                      <UserX className="w-3.5 h-3.5 text-[#BB8A52]" />
+                                    ) : (
+                                      <UserCheck className="w-3.5 h-3.5 text-[#6D9773]" />
+                                    )}
                                   </button>
-                                )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteWorkspaceTarget(ws)}
+                                    className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                                    title="Hapus Workspace Mitra"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -2119,18 +2409,30 @@ export function UserManagementView() {
           )}
 
           {(inviteForm.role === 'Super Admin' || inviteForm.workspaceMode === 'isolated') && (
-            <div className="p-3.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
-              <label className="block text-xs font-semibold mb-1">
-                Nama Usaha / Workspace Mitra *
-              </label>
-              <input
-                type="text"
-                required
-                value={inviteForm.workspaceName}
-                onChange={(e) => setInviteForm({ ...inviteForm, workspaceName: e.target.value })}
-                placeholder="Contoh: Jamur Mitra Bandung"
-                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs"
-              />
+            <div className="space-y-3">
+              <div className="p-3.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
+                <label className="block text-xs font-semibold mb-1">
+                  Nama Usaha / Workspace Mitra *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={inviteForm.workspaceName}
+                  onChange={(e) => setInviteForm({ ...inviteForm, workspaceName: e.target.value })}
+                  placeholder="Contoh: Jamur Mitra Bandung"
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs"
+                />
+              </div>
+              {renderSubscriptionFields({
+                startDate: inviteForm.subscriptionStartDate,
+                endDate: inviteForm.subscriptionEndDate,
+                onChange: (nextStart, nextEnd) =>
+                  setInviteForm({
+                    ...inviteForm,
+                    subscriptionStartDate: nextStart,
+                    subscriptionEndDate: nextEnd,
+                  }),
+              })}
             </div>
           )}
 
@@ -2281,15 +2583,27 @@ export function UserManagementView() {
             </div>
 
             {isIsolatedTenant(editUserTarget) && (
-              <div className="p-3.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
-                <label className="block text-xs font-medium mb-1">Nama Workspace Mitra</label>
-                <input
-                  type="text"
-                  required
-                  value={editUserForm.workspaceName}
-                  onChange={(e) => setEditUserForm({ ...editUserForm, workspaceName: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs"
-                />
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
+                  <label className="block text-xs font-medium mb-1">Nama Workspace Mitra</label>
+                  <input
+                    type="text"
+                    required
+                    value={editUserForm.workspaceName}
+                    onChange={(e) => setEditUserForm({ ...editUserForm, workspaceName: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs"
+                  />
+                </div>
+                {renderSubscriptionFields({
+                  startDate: editUserForm.subscriptionStartDate,
+                  endDate: editUserForm.subscriptionEndDate,
+                  onChange: (nextStart, nextEnd) =>
+                    setEditUserForm({
+                      ...editUserForm,
+                      subscriptionStartDate: nextStart,
+                      subscriptionEndDate: nextEnd,
+                    }),
+                })}
               </div>
             )}
 
@@ -2443,15 +2757,27 @@ export function UserManagementView() {
             </div>
 
             {isIsolatedTenant(editInviteTarget) && (
-              <div className="p-3.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
-                <label className="block text-xs font-medium mb-1">Nama Workspace Mitra</label>
-                <input
-                  type="text"
-                  required
-                  value={editInviteForm.workspaceName}
-                  onChange={(e) => setEditInviteForm({ ...editInviteForm, workspaceName: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs"
-                />
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
+                  <label className="block text-xs font-medium mb-1">Nama Workspace Mitra</label>
+                  <input
+                    type="text"
+                    required
+                    value={editInviteForm.workspaceName}
+                    onChange={(e) => setEditInviteForm({ ...editInviteForm, workspaceName: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs"
+                  />
+                </div>
+                {renderSubscriptionFields({
+                  startDate: editInviteForm.subscriptionStartDate,
+                  endDate: editInviteForm.subscriptionEndDate,
+                  onChange: (nextStart, nextEnd) =>
+                    setEditInviteForm({
+                      ...editInviteForm,
+                      subscriptionStartDate: nextStart,
+                      subscriptionEndDate: nextEnd,
+                    }),
+                })}
               </div>
             )}
 
@@ -2757,7 +3083,12 @@ export function UserManagementView() {
         onClose={() => setDeleteUserTarget(null)}
         onConfirm={handleRemoveUser}
         title="Hapus Akun Pengguna"
-        message={`Hapus akun "${deleteUserTarget?.email || deleteUserTarget?.displayName || ''}" dan cabut seluruh aksesnya dari sistem?`}
+        message={`Hapus akun "${
+          deleteUserTarget
+            ? formatLoginIdentityDisplay(deleteUserTarget.email, deleteUserTarget.username) ||
+              deleteUserTarget.displayName
+            : ''
+        }" dan cabut seluruh aksesnya dari sistem?`}
         confirmLabel="Hapus Akun"
         danger
         loading={saving}
@@ -2768,8 +3099,26 @@ export function UserManagementView() {
         onClose={() => setDeleteInviteTarget(null)}
         onConfirm={handleRemoveInvite}
         title="Hapus Undangan Pengguna"
-        message={`Hapus undangan "${deleteInviteTarget?.email || deleteInviteTarget?.partnerCode || deleteInviteTarget?.phoneNumber || deleteInviteTarget?.displayName || ''}" dari daftar akses?`}
+        message={`Hapus undangan "${
+          deleteInviteTarget
+            ? formatLoginIdentityDisplay(deleteInviteTarget.email, deleteInviteTarget.username) ||
+              deleteInviteTarget.partnerCode ||
+              deleteInviteTarget.phoneNumber ||
+              deleteInviteTarget.displayName
+            : ''
+        }" dari daftar akses?`}
         confirmLabel="Hapus Undangan"
+        danger
+        loading={saving}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteWorkspaceTarget)}
+        onClose={() => setDeleteWorkspaceTarget(null)}
+        onConfirm={handleRemoveWorkspace}
+        title="Hapus Workspace Mitra"
+        message={`Hapus workspace mitra "${deleteWorkspaceTarget?.workspaceName || ''}" beserta seluruh undangan login terkait?`}
+        confirmLabel="Hapus Workspace"
         danger
         loading={saving}
       />

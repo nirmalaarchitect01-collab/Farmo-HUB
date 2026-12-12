@@ -107,6 +107,7 @@ export function AppShell({
     settings,
     partnerOverview,
     exitPartnerOverview,
+    subscriptionStatus,
   } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -184,6 +185,19 @@ export function AppShell({
                 ? `Akun Mitra · ${settings.farmName}`
                 : settings.farmName}
             </p>
+            {isIsolatedTenant(userAccount) &&
+              !partnerOverview &&
+              subscriptionStatus.hasSubscriptionWindow && (
+                <span
+                  className={`inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                    subscriptionStatus.isAccessAllowed
+                      ? 'bg-[#6D9773]/25 text-[#D8EBDC]'
+                      : 'bg-red-500/25 text-red-200'
+                  }`}
+                >
+                  {subscriptionStatus.label}
+                </span>
+              )}
           </div>
         </motion.button>
         <motion.button

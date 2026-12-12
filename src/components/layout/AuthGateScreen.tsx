@@ -42,8 +42,10 @@ export function AuthGateScreen({
   const {
     authState,
     firebaseUser,
+    userAccount,
     pendingInvite,
     lookupMismatchMessage,
+    inactiveReason,
     loginWithGoogle,
     loginWithEmailPassword,
     sendPasswordReset,
@@ -929,7 +931,7 @@ export function AuthGateScreen({
 
           {authState === 'inactive' && firebaseUser && (
             <>
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="inline-flex items-center gap-2 text-xs font-semibold text-red-600 dark:text-red-400">
                   <AlertCircle className="w-4 h-4" />
                   <span>Akun Dinonaktifkan</span>
@@ -938,8 +940,20 @@ export function AuthGateScreen({
                   Akses Ditangguhkan
                 </h2>
                 <p className="text-sm text-[#4A6357] dark:text-[#98B4A6]">
-                  {`Akun ${formatLoginIdentityDisplay(firebaseUser.email)} berstatus nonaktif. Silakan hubungi Super Admin untuk mengaktifkan kembali akses Anda.`}
+                  {inactiveReason ||
+                    `Akun ${formatLoginIdentityDisplay(firebaseUser.email, userAccount?.username)} berstatus nonaktif. Silakan hubungi Super Admin untuk mengaktifkan kembali akses Anda.`}
                 </p>
+                {(userAccount?.subscriptionStartDate || userAccount?.subscriptionEndDate) && (
+                  <div className="p-3 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs space-y-1 text-[#4A6357] dark:text-[#98B4A6]">
+                    <p className="font-semibold text-[#10241C] dark:text-[#ECF3EE]">
+                      Informasi Periode Langganan
+                    </p>
+                    <p className="tabular-nums">
+                      Mulai: {userAccount.subscriptionStartDate || '-'} · Berakhir:{' '}
+                      {userAccount.subscriptionEndDate || 'Tanpa batas'}
+                    </p>
+                  </div>
+                )}
               </div>
               <button
                 type="button"

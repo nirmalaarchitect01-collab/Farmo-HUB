@@ -813,9 +813,9 @@ service cloud.firestore {
     }
 
     function inviteCanBeManagedByActor(data) {
-      return (isDefaultSuperAdmin() && (docTenant(data) == 'default' || data.role == 'Super Admin')) ||
+      return isDefaultSuperAdmin() ||
         (isDefaultPengelola() && data.role == 'Super Admin' && docTenant(data) != 'default' && ('restrictedToGrantedModules' in data) && data.restrictedToGrantedModules == true) ||
-        (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'create') && docTenant(data) == userTenant() && data.role != 'Super Admin');
+        (!isDefaultTenant() && isSuperAdmin() && (hasPerm('users', 'create') || hasPerm('users', 'edit')) && docTenant(data) == userTenant() && data.role != 'Super Admin');
     }
 
     // --- System & Multi-Tenant Identity Collections ---
@@ -942,12 +942,12 @@ service cloud.firestore {
            incoming().role == get(/databases/$(database)/documents/userInvites/$(existing().inviteId)).data.role &&
            incoming().permissions == get(/databases/$(database)/documents/userInvites/$(existing().inviteId)).data.permissions &&
            incoming().status == 'active' &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'authMode', 'claimedLookupId', 'status', 'role', 'workspaceName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'permissions', 'lastLoginAt', 'updatedAt'])) ||
-          (isDefaultSuperAdmin() && (docTenant(existing()) == 'default' || (existing().role == 'Super Admin' && docTenant(existing()) != 'default')) &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'authMode', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'authMode', 'claimedLookupId', 'status', 'role', 'workspaceName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'subscriptionStartDate', 'subscriptionEndDate', 'permissions', 'lastLoginAt', 'updatedAt'])) ||
+          (isDefaultSuperAdmin() &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'authMode', 'workspaceName', 'restrictedToGrantedModules', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'updatedAt'])) ||
           (isDefaultPengelola() && existing().role == 'Super Admin' && docTenant(existing()) != 'default' &&
            incoming().role == 'Super Admin' && incoming().restrictedToGrantedModules == true &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'status', 'authMode', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'status', 'authMode', 'workspaceName', 'restrictedToGrantedModules', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'updatedAt'])) ||
           (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'edit') &&
            docTenant(existing()) == userTenant() && existing().role != 'Super Admin' && incoming().role != 'Super Admin' &&
            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'authMode', 'permissions', 'updatedAt']))
@@ -1019,10 +1019,10 @@ service cloud.firestore {
           (inviteCanBeManagedByActor(existing()) &&
            incoming().email == existing().email &&
            (existing().role != 'Super Admin' || incoming().role == 'Super Admin') &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'authMode', 'notifiedAt', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'permissions', 'updatedAt']))
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'authMode', 'notifiedAt', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'updatedAt']))
         );
       allow delete: if isValidId(inviteId) && isAuthIdentityValid() && (
-        (isDefaultSuperAdmin() && (docTenant(existing()) == 'default' || existing().role == 'Super Admin')) ||
+        isDefaultSuperAdmin() ||
         (isDefaultPengelola() && existing().role == 'Super Admin' && docTenant(existing()) != 'default') ||
         (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'delete') && docTenant(existing()) == userTenant() && existing().role != 'Super Admin')
       );
@@ -1037,7 +1037,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           isDefaultSuperAdmin() ||
           (isDefaultPengelola() && incoming().role == 'Super Admin' && incoming().tenantId != 'default') ||
-          (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'create') && incoming().tenantId == userTenant() && incoming().role != 'Super Admin')
+          (!isDefaultTenant() && isSuperAdmin() && (hasPerm('users', 'create') || hasPerm('users', 'edit')) && incoming().tenantId == userTenant() && incoming().role != 'Super Admin')
         );
       allow update: if isValidId(lookupId) && isSignedIn() && isValidLoginLookup(incoming()) &&
         incoming().createdAt == existing().createdAt &&
@@ -1045,7 +1045,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           isDefaultSuperAdmin() ||
           (isDefaultPengelola() && existing().role == 'Super Admin' && existing().tenantId != 'default' && incoming().role == 'Super Admin' && incoming().tenantId == existing().tenantId) ||
-          (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'edit') && existing().tenantId == userTenant() && incoming().tenantId == userTenant() && incoming().role != 'Super Admin') ||
+          (!isDefaultTenant() && isSuperAdmin() && (hasPerm('users', 'edit') || hasPerm('users', 'create')) && existing().tenantId == userTenant() && incoming().tenantId == userTenant() && incoming().role != 'Super Admin') ||
           (existsAfter(userDocPath(request.auth.uid)) &&
            existing().inviteId != '' &&
            getAfter(userDocPath(request.auth.uid)).data.inviteId == existing().inviteId &&
@@ -1059,7 +1059,7 @@ service cloud.firestore {
       allow delete: if isValidId(lookupId) && isAuthIdentityValid() && (
         isDefaultSuperAdmin() ||
         (isDefaultPengelola() && existing().role == 'Super Admin' && existing().tenantId != 'default') ||
-        (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'delete') && existing().tenantId == userTenant())
+        (!isDefaultTenant() && isSuperAdmin() && (hasPerm('users', 'delete') || hasPerm('users', 'edit')) && existing().tenantId == userTenant())
       );
     }
 
@@ -1086,7 +1086,7 @@ service cloud.firestore {
       allow update: if isValidId(tenantId) && isAuthIdentityValid() && isValidWorkspace(incoming()) &&
         (isWorkspaceOwner(tenantId) || isDefaultSuperAdmin() || isDefaultPengelola()) &&
         incoming().tenantId == existing().tenantId &&
-        (incoming().ownerUid == existing().ownerUid || isWorkspaceOwner(tenantId)) &&
+        (incoming().ownerUid == existing().ownerUid || isWorkspaceOwner(tenantId) || isDefaultSuperAdmin() || isDefaultPengelola()) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if isValidId(tenantId) && (isDefaultSuperAdmin() || isDefaultPengelola());

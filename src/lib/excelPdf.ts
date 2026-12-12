@@ -80,6 +80,47 @@ export async function exportRowsToExcel(params: {
   );
 }
 
+export async function buildMultiSheetExcelBuffer(params: {
+  sheets: {
+    sheetName: string;
+    columns: ExcelColumnDef[];
+    rows: Record<string, unknown>[];
+  }[];
+}): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'FARMO HUB';
+  wb.created = new Date();
+
+  for (const sh of params.sheets) {
+    const ws = wb.addWorksheet(sh.sheetName.slice(0, 31));
+    ws.columns = sh.columns.map((c) => ({
+      header: c.header,
+      key: c.key,
+      width: c.width || 20,
+    }));
+    const headerRow = ws.getRow(1);
+    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0C3B2E' } };
+    headerRow.alignment = { vertical: 'middle', horizontal: 'left' };
+
+    for (const r of sh.rows) {
+      const added = ws.addRow(r);
+      sh.columns.forEach((col, idx) => {
+        const cell = added.getCell(idx + 1);
+        if (col.isCurrency) {
+          cell.numFmt = '"Rp"#,##0;("Rp"#,##0);"-"';
+          cell.alignment = { horizontal: 'right' };
+        } else if (col.isNumber) {
+          cell.numFmt = '#,##0.##';
+          cell.alignment = { horizontal: 'right' };
+        }
+      });
+    }
+  }
+
+  return wb.xlsx.writeBuffer();
+}
+
 export async function downloadExcelTemplate(
   templateName: string,
   headers: string[],

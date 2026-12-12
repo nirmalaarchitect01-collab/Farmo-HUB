@@ -65,6 +65,10 @@ import {
   resolveEmailOrUsernameInput,
 } from '../lib/authIdentifiers';
 import {
+  evaluateSubscriptionPeriod,
+  normalizeSubscriptionDate,
+} from '../lib/subscription';
+import {
   computeInvoiceStatusFromTransactions,
   distributeInvoiceStatusToTransactions,
   mapTransactionAccounts,
@@ -93,6 +97,7 @@ import {
   TransactionRecord,
   UserAccount,
   UserInvite,
+  WorkspaceRecord,
 } from '../types/ims';
 
 export function makeId(prefix: string): string {
@@ -629,6 +634,8 @@ async function syncLoginLookupRecords(params: {
   role: RoleName;
   status: 'active' | 'inactive' | 'claimed';
   email?: string;
+  subscriptionStartDate?: string;
+  subscriptionEndDate?: string;
   actorUid: string;
 }): Promise<void> {
   const prevPhoneId = params.prevPhone ? await computeLoginLookupId('phone', params.prevPhone) : '';
@@ -653,6 +660,8 @@ async function syncLoginLookupRecords(params: {
 
   const cleanEmail = (params.email || '').trim().toLowerCase();
   const isSyntheticEmail = isInternalPlaceholderEmail(cleanEmail);
+  const subStart = normalizeSubscriptionDate(params.subscriptionStartDate);
+  const subEnd = normalizeSubscriptionDate(params.subscriptionEndDate);
 
   const basePayload: Record<string, unknown> = {
     inviteId: params.inviteId || '',
@@ -663,6 +672,8 @@ async function syncLoginLookupRecords(params: {
     status: params.status,
     emailRequired: Boolean(cleanEmail && cleanEmail.includes('@') && !isSyntheticEmail),
     emailHintMasked: isSyntheticEmail ? '' : maskEmailAddress(cleanEmail),
+    subscriptionStartDate: subStart,
+    subscriptionEndDate: subEnd,
     updatedBy: params.actorUid,
     updatedAt: serverTimestamp(),
   };
@@ -739,6 +750,10 @@ export async function loginWithDirectIdentifier(
   if (lookup.status === 'inactive') {
     throw new Error('Akses untuk Nomor HP / Kode Mitra ini sedang dinonaktifkan oleh Super Admin.');
   }
+  const lookupSub = evaluateSubscriptionPeriod(lookup.subscriptionStartDate, lookup.subscriptionEndDate);
+  if (!lookupSub.isAccessAllowed) {
+    throw new Error(lookupSub.reason || 'Masa berlangganan akun ini sedang tidak aktif.');
+  }
   if (!lookup.inviteId) {
     throw new Error('Data pendaftaran akun untuk identitas ini tidak ditemukan. Hubungi Super Admin.');
   }
@@ -770,6 +785,10 @@ export async function loginWithDirectIdentifier(
   if (invite.status === 'inactive') {
     throw new Error('Akun ini sedang dinonaktifkan oleh Super Admin.');
   }
+  const inviteSub = evaluateSubscriptionPeriod(invite.subscriptionStartDate, invite.subscriptionEndDate);
+  if (!inviteSub.isAccessAllowed) {
+    throw new Error(inviteSub.reason || 'Masa berlangganan akun ini sedang tidak aktif.');
+  }
   const effTenantId = getEffectiveTenantId(invite);
   const isolated = effTenantId !== DEFAULT_TENANT_ID;
 
@@ -780,8 +799,15 @@ export async function loginWithDirectIdentifier(
   const accountEmail = cleanExistingEmail || `${safeToken}@direct.farmohub.local`;
   const safeDisplayName = clampStr(invite.displayName || accountEmail, 150, accountEmail);
 
-  const userRef = doc(db, 'users', firebaseUser.uid);
-  const existingUserSnap = await getDoc(userRef);
+  let userRef = doc(db, 'users', firebaseUser.uid);
+  let existingUserSnap = await getDoc(userRef);
+  if (existingUserSnap.exists() && existingUserSnap.data()?.inviteId !== invite.id) {
+    await signOut(auth).catch(() => undefined);
+    const freshCred = await signInAnonymously(auth);
+    firebaseUser = freshCred.user;
+    userRef = doc(db, 'users', firebaseUser.uid);
+    existingUserSnap = await getDoc(userRef);
+  }
 
   const nextAccount: UserAccount = {
     uid: firebaseUser.uid,
@@ -797,6 +823,8 @@ export async function loginWithDirectIdentifier(
     claimedLookupId: lookup.id,
     tenantId: effTenantId,
     ...(invite.workspaceName ? { workspaceName: invite.workspaceName } : {}),
+    ...(invite.subscriptionStartDate ? { subscriptionStartDate: invite.subscriptionStartDate } : {}),
+    ...(invite.subscriptionEndDate ? { subscriptionEndDate: invite.subscriptionEndDate } : {}),
     restrictedToGrantedModules: Boolean(
       invite.restrictedToGrantedModules ?? (isolated && invite.role === 'Super Admin')
     ),
@@ -816,6 +844,8 @@ export async function loginWithDirectIdentifier(
       ...(invite.phoneNumber ? { phoneNumber: invite.phoneNumber } : {}),
       ...(invite.normalizedPhone ? { normalizedPhone: invite.normalizedPhone } : {}),
       ...(invite.partnerCode ? { partnerCode: invite.partnerCode } : {}),
+      subscriptionStartDate: invite.subscriptionStartDate || '',
+      subscriptionEndDate: invite.subscriptionEndDate || '',
       permissions: nextAccount.permissions,
       lastLoginAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -881,6 +911,25 @@ export async function loginWithDirectIdentifier(
   try {
     await batch.commit();
     if (isolated) {
+      const wsRef = doc(db, 'workspaces', effTenantId);
+      const wsSnapCheck = await getDoc(wsRef);
+      if (wsSnapCheck.exists()) {
+        const wsCheckData = wsSnapCheck.data() as WorkspaceRecord;
+        if (wsCheckData.status !== 'active') {
+          await signOut(auth).catch(() => undefined);
+          throw new Error(
+            `Workspace mitra "${wsCheckData.workspaceName || invite.workspaceName || effTenantId}" sedang dinonaktifkan oleh Super Admin.`
+          );
+        }
+        const wsSub = evaluateSubscriptionPeriod(
+          wsCheckData.subscriptionStartDate,
+          wsCheckData.subscriptionEndDate
+        );
+        if (!wsSub.isAccessAllowed) {
+          await signOut(auth).catch(() => undefined);
+          throw new Error(wsSub.reason || 'Masa berlangganan workspace ini sedang tidak aktif.');
+        }
+      }
       await syncWorkspaceMemberDoc({
         tenantId: effTenantId,
         uid: firebaseUser.uid,
@@ -896,8 +945,7 @@ export async function loginWithDirectIdentifier(
         actorUid: firebaseUser.uid,
       });
       if (invite.role === 'Super Admin') {
-        const wsRef = doc(db, 'workspaces', effTenantId);
-        const wsSnap = await getDoc(wsRef);
+        const wsSnap = wsSnapCheck;
         const wsName = clampStr(invite.workspaceName || safeDisplayName, 160, 'Mitra Farmo Hub');
         if (wsSnap.exists()) {
           await updateDoc(wsRef, {
@@ -919,6 +967,8 @@ export async function loginWithDirectIdentifier(
             ...(invite.partnerCode ? { partnerCode: invite.partnerCode } : {}),
             createdByUid: invite.invitedByUid,
             status: 'active',
+            ...(invite.subscriptionStartDate ? { subscriptionStartDate: invite.subscriptionStartDate } : {}),
+            ...(invite.subscriptionEndDate ? { subscriptionEndDate: invite.subscriptionEndDate } : {}),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -1100,6 +1150,7 @@ export async function resolveAuthenticatedUser(
   pendingInvite?: UserInvite;
   bootstrap?: BootstrapConfig | null;
   lookupMismatchMessage?: string;
+  inactiveReason?: string;
 }> {
   const bootstrap = await getBootstrapConfig();
   if (!bootstrap) {
@@ -1117,7 +1168,55 @@ export async function resolveAuthenticatedUser(
           state: 'inactive',
           userAccount: userData,
           bootstrap,
+          inactiveReason: 'Akun Anda berstatus nonaktif. Silakan hubungi Super Admin untuk mengaktifkan kembali akses.',
         };
+      }
+      const userSub = evaluateSubscriptionPeriod(
+        userData.subscriptionStartDate,
+        userData.subscriptionEndDate
+      );
+      if (!userSub.isAccessAllowed) {
+        return {
+          state: 'inactive',
+          userAccount: userData,
+          bootstrap,
+          inactiveReason: userSub.reason,
+        };
+      }
+      if (isIsolatedTenant(userData)) {
+        const effTid = getEffectiveTenantId(userData);
+        try {
+          const wsSnap = await getDoc(doc(db, 'workspaces', effTid));
+          if (wsSnap.exists()) {
+            const wsData = wsSnap.data() as WorkspaceRecord;
+            if (wsData.status !== 'active') {
+              return {
+                state: 'inactive',
+                userAccount: userData,
+                bootstrap,
+                inactiveReason: `Workspace mitra "${wsData.workspaceName || userData.workspaceName || effTid}" sedang dinonaktifkan oleh Super Admin.`,
+              };
+            }
+            const wsSub = evaluateSubscriptionPeriod(wsData.subscriptionStartDate, wsData.subscriptionEndDate);
+            if (!wsSub.isAccessAllowed) {
+              return {
+                state: 'inactive',
+                userAccount: userData,
+                bootstrap,
+                inactiveReason: wsSub.reason,
+              };
+            }
+            if (
+              (!userData.subscriptionStartDate && wsData.subscriptionStartDate) ||
+              (!userData.subscriptionEndDate && wsData.subscriptionEndDate)
+            ) {
+              userData.subscriptionStartDate = wsData.subscriptionStartDate || userData.subscriptionStartDate;
+              userData.subscriptionEndDate = wsData.subscriptionEndDate || userData.subscriptionEndDate;
+            }
+          }
+        } catch {
+          // continue if workspace doc read is unavailable
+        }
       }
       // Preserve user-customized profile fields while updating lastLoginAt (non-blocking if offline)
       const preservedName = userData.displayName || firebaseUser.displayName || userData.email;
@@ -1249,6 +1348,14 @@ export async function resolveAuthenticatedUser(
     if (invite.status !== 'active') {
       return { state: 'uninvited', bootstrap };
     }
+    const inviteSub = evaluateSubscriptionPeriod(invite.subscriptionStartDate, invite.subscriptionEndDate);
+    if (!inviteSub.isAccessAllowed) {
+      return {
+        state: 'inactive',
+        bootstrap,
+        inactiveReason: inviteSub.reason,
+      };
+    }
 
     // Require explicit user approval confirmation on first login
     return {
@@ -1296,6 +1403,8 @@ export async function confirmAndClaimInvite(
     authMode: effectiveAuthMode,
     tenantId: effTenantId,
     ...(invite.workspaceName ? { workspaceName: invite.workspaceName } : {}),
+    ...(invite.subscriptionStartDate ? { subscriptionStartDate: invite.subscriptionStartDate } : {}),
+    ...(invite.subscriptionEndDate ? { subscriptionEndDate: invite.subscriptionEndDate } : {}),
     restrictedToGrantedModules: Boolean(invite.restrictedToGrantedModules ?? (isolated && invite.role === 'Super Admin')),
     inviteId: invite.id,
     permissions: normalizePermissions(invite.permissions, invite.role),
@@ -2667,6 +2776,8 @@ export async function inviteOrUpdateUser(
     permissions: PermissionMatrix;
     workspaceName?: string;
     workspaceMode?: 'same' | 'isolated';
+    subscriptionStartDate?: string;
+    subscriptionEndDate?: string;
   },
   actor: UserAccount
 ): Promise<{
@@ -2700,6 +2811,12 @@ export async function inviteOrUpdateUser(
   }
   if (resolvedIdentity?.isSyntheticUsername && !rawPassword) {
     throw new Error('Akun login berbasis Username (tanpa Email) wajib diberi Password minimal 6 karakter.');
+  }
+
+  const subStart = normalizeSubscriptionDate(params.subscriptionStartDate);
+  const subEnd = normalizeSubscriptionDate(params.subscriptionEndDate);
+  if (subStart && subEnd && subEnd < subStart) {
+    throw new Error('Tanggal Berakhir Berlangganan tidak boleh lebih awal dari Tanggal Mulai Berlangganan.');
   }
 
   const cleanName = params.displayName.trim();
@@ -2748,7 +2865,14 @@ export async function inviteOrUpdateUser(
   try {
     if (emailLower) {
       const existingUsersSnap = await getDocs(
-        query(collection(db, 'users'), where('email', '==', emailLower), limit(1))
+        actorTenant !== DEFAULT_TENANT_ID
+          ? query(
+              collection(db, 'users'),
+              where('tenantId', '==', actorTenant),
+              where('email', '==', emailLower),
+              limit(1)
+            )
+          : query(collection(db, 'users'), where('email', '==', emailLower), limit(1))
       );
 
       if (!existingUsersSnap.empty) {
@@ -2903,6 +3027,8 @@ export async function inviteOrUpdateUser(
           workspaceName: cleanWorkspaceName,
           invitedByTenantId: actorTenant,
           restrictedToGrantedModules: isPartnerSuperAdmin,
+          ...(subStart ? { subscriptionStartDate: subStart } : {}),
+          ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
           permissions: normalizedPerms,
           updatedAt: serverTimestamp(),
         });
@@ -2922,6 +3048,8 @@ export async function inviteOrUpdateUser(
           workspaceName: cleanWorkspaceName,
           invitedByTenantId: actorTenant,
           restrictedToGrantedModules: isPartnerSuperAdmin,
+          ...(subStart ? { subscriptionStartDate: subStart } : {}),
+          ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
           permissions: normalizedPerms,
           invitedByUid: actor.uid,
           createdAt: serverTimestamp(),
@@ -2944,6 +3072,8 @@ export async function inviteOrUpdateUser(
         tenantId: targetTenantId,
         workspaceName: cleanWorkspaceName,
         restrictedToGrantedModules: isPartnerSuperAdmin,
+        ...(subStart ? { subscriptionStartDate: subStart } : {}),
+        ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
         inviteId,
         permissions: normalizedPerms,
       };
@@ -2972,6 +3102,8 @@ export async function inviteOrUpdateUser(
             ownerPhone: displayPhone,
             partnerCode: cleanCode,
             status: 'active',
+            ...(subStart ? { subscriptionStartDate: subStart } : {}),
+            ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -2984,6 +3116,8 @@ export async function inviteOrUpdateUser(
             ...(cleanCode ? { partnerCode: cleanCode } : {}),
             createdByUid: actor.uid,
             status: 'active',
+            ...(subStart ? { subscriptionStartDate: subStart } : {}),
+            ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -3047,6 +3181,8 @@ export async function inviteOrUpdateUser(
         role: params.role,
         status: 'claimed',
         email: emailLower,
+        subscriptionStartDate: subStart,
+        subscriptionEndDate: subEnd,
         actorUid: actor.uid,
       });
 
@@ -3090,6 +3226,8 @@ export async function inviteOrUpdateUser(
         workspaceName: cleanWorkspaceName,
         invitedByTenantId: actorTenant,
         restrictedToGrantedModules: isPartnerSuperAdmin,
+        ...(subStart ? { subscriptionStartDate: subStart } : {}),
+        ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
         permissions: normalizedPerms,
         updatedAt: serverTimestamp(),
       });
@@ -3109,6 +3247,8 @@ export async function inviteOrUpdateUser(
         workspaceName: cleanWorkspaceName,
         invitedByTenantId: actorTenant,
         restrictedToGrantedModules: isPartnerSuperAdmin,
+        ...(subStart ? { subscriptionStartDate: subStart } : {}),
+        ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
         permissions: normalizedPerms,
         invitedByUid: actor.uid,
         createdAt: serverTimestamp(),
@@ -3126,6 +3266,8 @@ export async function inviteOrUpdateUser(
           ownerPhone: displayPhone,
           partnerCode: cleanCode,
           status: initialStatus,
+          ...(subStart ? { subscriptionStartDate: subStart } : {}),
+          ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -3138,6 +3280,8 @@ export async function inviteOrUpdateUser(
           ...(cleanCode ? { partnerCode: cleanCode } : {}),
           createdByUid: actor.uid,
           status: initialStatus,
+          ...(subStart ? { subscriptionStartDate: subStart } : {}),
+          ...(subEnd ? { subscriptionEndDate: subEnd } : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -3165,6 +3309,8 @@ export async function inviteOrUpdateUser(
       role: params.role,
       status: initialStatus,
       email: emailLower,
+      subscriptionStartDate: subStart,
+      subscriptionEndDate: subEnd,
       actorUid: actor.uid,
     });
 
@@ -3217,6 +3363,8 @@ export async function updateInviteAccess(
     status: 'active' | 'inactive' | 'claimed';
     permissions: PermissionMatrix;
     workspaceName?: string;
+    subscriptionStartDate?: string;
+    subscriptionEndDate?: string;
   },
   actor: UserAccount
 ): Promise<void> {
@@ -3236,6 +3384,17 @@ export async function updateInviteAccess(
   }
   if (!invite.email && !normalizedPhone && !cleanCode) {
     throw new Error('Undangan tanpa Email Google wajib memiliki minimal Nomor HP atau Kode Mitra.');
+  }
+  const subStart =
+    updates.subscriptionStartDate !== undefined
+      ? normalizeSubscriptionDate(updates.subscriptionStartDate)
+      : normalizeSubscriptionDate(invite.subscriptionStartDate);
+  const subEnd =
+    updates.subscriptionEndDate !== undefined
+      ? normalizeSubscriptionDate(updates.subscriptionEndDate)
+      : normalizeSubscriptionDate(invite.subscriptionEndDate);
+  if (subStart && subEnd && subEnd < subStart) {
+    throw new Error('Tanggal Berakhir Berlangganan tidak boleh lebih awal dari Tanggal Mulai Berlangganan.');
   }
 
   await assertUniqueIdentifiers({
@@ -3257,6 +3416,8 @@ export async function updateInviteAccess(
       role: updates.role,
       status: updates.status,
       ...(nextWorkspaceName !== undefined ? { workspaceName: nextWorkspaceName } : {}),
+      subscriptionStartDate: subStart,
+      subscriptionEndDate: subEnd,
       permissions: normalizedPerms,
       updatedAt: serverTimestamp(),
     });
@@ -3270,6 +3431,8 @@ export async function updateInviteAccess(
             ownerPhone: displayPhone,
             partnerCode: cleanCode,
             status: wsNextStatus,
+            subscriptionStartDate: subStart,
+            subscriptionEndDate: subEnd,
             updatedAt: serverTimestamp(),
           });
           await syncWorkspaceProfileDoc({
@@ -3298,6 +3461,8 @@ export async function updateInviteAccess(
       role: updates.role,
       status: updates.status,
       email: invite.email,
+      subscriptionStartDate: subStart,
+      subscriptionEndDate: subEnd,
       actorUid: actor.uid,
     });
     await writeAuditLog({
@@ -3315,12 +3480,25 @@ export async function updateInviteAccess(
 }
 
 export async function removeInvite(invite: UserInvite, actor: UserAccount): Promise<void> {
+  const invTenant = getEffectiveTenantId(invite);
   try {
     await deleteDoc(doc(db, 'userInvites', invite.id));
     await deleteLoginLookupsForIdentity({
       normalizedPhone: invite.normalizedPhone,
       partnerCode: invite.partnerCode,
     });
+    if (isIsolatedTenant(invite) && invite.role === 'Super Admin') {
+      try {
+        await deleteDoc(doc(db, 'workspaces', invTenant, 'profile', 'default'));
+      } catch {
+        // ignore missing profile
+      }
+      try {
+        await deleteDoc(doc(db, 'workspaces', invTenant));
+      } catch {
+        // ignore missing workspace
+      }
+    }
     await writeAuditLog({
       user: actor,
       actionType: 'Hapus Undangan',
@@ -3344,6 +3522,8 @@ export async function updateExistingUserAccess(
     phoneNumber?: string;
     partnerCode?: string;
     workspaceName?: string;
+    subscriptionStartDate?: string;
+    subscriptionEndDate?: string;
   },
   actor: UserAccount
 ): Promise<void> {
@@ -3360,6 +3540,17 @@ export async function updateExistingUserAccess(
   }
   if ((updates.partnerCode ?? '').trim() && !isValidPartnerCode(cleanCode)) {
     throw new Error('Format Kode Mitra tidak valid (minimal 3 karakter huruf/angka).');
+  }
+  const subStart =
+    updates.subscriptionStartDate !== undefined
+      ? normalizeSubscriptionDate(updates.subscriptionStartDate)
+      : normalizeSubscriptionDate(targetUser.subscriptionStartDate);
+  const subEnd =
+    updates.subscriptionEndDate !== undefined
+      ? normalizeSubscriptionDate(updates.subscriptionEndDate)
+      : normalizeSubscriptionDate(targetUser.subscriptionEndDate);
+  if (subStart && subEnd && subEnd < subStart) {
+    throw new Error('Tanggal Berakhir Berlangganan tidak boleh lebih awal dari Tanggal Mulai Berlangganan.');
   }
 
   await assertUniqueIdentifiers({
@@ -3386,6 +3577,8 @@ export async function updateExistingUserAccess(
       ...(targetUser.role === 'Super Admin' && isIsolatedTenant(targetUser)
         ? { restrictedToGrantedModules: true }
         : {}),
+      subscriptionStartDate: subStart,
+      subscriptionEndDate: subEnd,
       permissions: normalizedPerms,
       updatedAt: serverTimestamp(),
     });
@@ -3395,6 +3588,7 @@ export async function updateExistingUserAccess(
         tenantId: targetTenant,
         uid: targetUser.uid,
         email: targetUser.email,
+        username: targetUser.username,
         displayName: cleanName,
         phoneNumber: displayPhone,
         partnerCode: cleanCode,
@@ -3410,21 +3604,28 @@ export async function updateExistingUserAccess(
 
     if (targetUser.role !== 'Super Admin' || isIsolatedTenant(targetUser)) {
       const linkedIds = Array.from(
-        new Set([targetUser.inviteId, emailToKey(targetUser.email)].filter(Boolean) as string[])
+        new Set([targetUser.inviteId, targetUser.email ? emailToKey(targetUser.email) : ''].filter(Boolean) as string[])
       );
       for (const invId of linkedIds) {
-        const invSnap = await getDoc(doc(db, 'userInvites', invId));
-        if (invSnap.exists()) {
-          await updateDoc(doc(db, 'userInvites', invId), {
-            displayName: cleanName,
-            phoneNumber: displayPhone,
-            normalizedPhone,
-            partnerCode: cleanCode,
-            role: updates.role,
-            ...(nextWorkspaceName !== undefined ? { workspaceName: nextWorkspaceName } : {}),
-            permissions: normalizedPerms,
-            updatedAt: serverTimestamp(),
-          });
+        try {
+          const invSnap = await getDoc(doc(db, 'userInvites', invId));
+          if (invSnap.exists()) {
+            await updateDoc(doc(db, 'userInvites', invId), {
+              displayName: cleanName,
+              phoneNumber: displayPhone,
+              normalizedPhone,
+              partnerCode: cleanCode,
+              role: updates.role,
+              status: effectiveStatus === 'inactive' ? 'inactive' : 'claimed',
+              ...(nextWorkspaceName !== undefined ? { workspaceName: nextWorkspaceName } : {}),
+              subscriptionStartDate: subStart,
+              subscriptionEndDate: subEnd,
+              permissions: normalizedPerms,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch {
+          // non-blocking invite sync
         }
       }
     }
@@ -3441,6 +3642,8 @@ export async function updateExistingUserAccess(
             ownerPhone: displayPhone,
             partnerCode: cleanCode,
             status: effectiveStatus,
+            subscriptionStartDate: subStart,
+            subscriptionEndDate: subEnd,
             updatedAt: serverTimestamp(),
           });
           await syncWorkspaceProfileDoc({
@@ -3471,6 +3674,8 @@ export async function updateExistingUserAccess(
       role: updates.role,
       status: effectiveStatus === 'active' ? 'claimed' : 'inactive',
       email: targetUser.email,
+      subscriptionStartDate: subStart,
+      subscriptionEndDate: subEnd,
       actorUid: actor.uid,
     });
 
@@ -3495,31 +3700,68 @@ export async function removeUserAccess(targetUser: UserAccount, actor: UserAccou
   if (targetUser.role === 'Super Admin' && !isIsolatedTenant(targetUser)) {
     throw new Error('Akun Super Admin utama tidak dapat dihapus.');
   }
+  const targetTenant = getEffectiveTenantId(targetUser);
+  const actorTenant = getEffectiveTenantId(actor);
   try {
     await deleteDoc(doc(db, 'users', targetUser.uid));
 
     if (isIsolatedTenant(targetUser)) {
-      const targetTenant = getEffectiveTenantId(targetUser);
       try {
         await deleteDoc(doc(db, 'workspaces', targetTenant, 'members', targetUser.uid));
       } catch {
         // ignore if member doc not created yet
       }
+      if (targetUser.role === 'Super Admin') {
+        try {
+          await deleteDoc(doc(db, 'workspaces', targetTenant, 'profile', 'default'));
+        } catch {
+          // ignore if profile doc missing
+        }
+        try {
+          await deleteDoc(doc(db, 'workspaces', targetTenant));
+        } catch {
+          // ignore if workspace doc missing
+        }
+      }
     }
 
-    const inviteIds = new Set<string>([emailToKey(targetUser.email)]);
+    const inviteIds = new Set<string>();
+    if (targetUser.email) {
+      inviteIds.add(emailToKey(targetUser.email));
+    }
     if (targetUser.inviteId) {
       inviteIds.add(targetUser.inviteId);
     }
-    const matchingInvites = await getDocs(
-      query(collection(db, 'userInvites'), where('email', '==', targetUser.email.toLowerCase()), limit(10))
-    );
-    matchingInvites.forEach((d) => inviteIds.add(d.id));
+    if (targetUser.email) {
+      try {
+        const matchingInvites = await getDocs(
+          actorTenant !== DEFAULT_TENANT_ID
+            ? query(
+                collection(db, 'userInvites'),
+                where('tenantId', '==', targetTenant),
+                where('email', '==', targetUser.email.toLowerCase()),
+                limit(10)
+              )
+            : query(
+                collection(db, 'userInvites'),
+                where('email', '==', targetUser.email.toLowerCase()),
+                limit(10)
+              )
+        );
+        matchingInvites.forEach((d) => inviteIds.add(d.id));
+      } catch {
+        // ignore list query restriction; direct inviteId/emailToKey still handled below
+      }
+    }
 
     for (const invId of inviteIds) {
-      const invSnap = await getDoc(doc(db, 'userInvites', invId));
-      if (invSnap.exists()) {
-        await deleteDoc(doc(db, 'userInvites', invId));
+      try {
+        const invSnap = await getDoc(doc(db, 'userInvites', invId));
+        if (invSnap.exists()) {
+          await deleteDoc(doc(db, 'userInvites', invId));
+        }
+      } catch {
+        // ignore if invite already deleted
       }
     }
 
@@ -3538,6 +3780,109 @@ export async function removeUserAccess(targetUser: UserAccount, actor: UserAccou
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${targetUser.uid}`);
+  }
+}
+
+export async function togglePartnerWorkspaceStatus(
+  ws: WorkspaceRecord,
+  nextStatus: 'active' | 'inactive',
+  actor: UserAccount
+): Promise<void> {
+  const tid = getEffectiveTenantId(ws.tenantId);
+  if (tid === DEFAULT_TENANT_ID) return;
+  try {
+    await updateDoc(doc(db, 'workspaces', tid), {
+      status: nextStatus,
+      updatedAt: serverTimestamp(),
+    });
+    await syncWorkspaceProfileDoc({
+      tenantId: tid,
+      workspaceName: ws.workspaceName,
+      ownerUid: ws.ownerUid || actor.uid,
+      ownerEmail: ws.ownerEmail,
+      ownerPhone: ws.ownerPhone,
+      partnerCode: ws.partnerCode,
+      status: nextStatus,
+      actorUid: actor.uid,
+    });
+    const invSnap = await getDocs(
+      query(collection(db, 'userInvites'), where('tenantId', '==', tid), limit(20))
+    );
+    for (const d of invSnap.docs) {
+      const inv = d.data() as UserInvite;
+      await updateDoc(doc(db, 'userInvites', d.id), {
+        status: nextStatus === 'inactive' ? 'inactive' : 'active',
+        updatedAt: serverTimestamp(),
+      });
+      await syncLoginLookupRecords({
+        prevPhone: inv.normalizedPhone,
+        nextPhone: inv.normalizedPhone,
+        prevCode: inv.partnerCode,
+        nextCode: inv.partnerCode,
+        inviteId: d.id,
+        tenantId: tid,
+        workspaceName: ws.workspaceName,
+        role: inv.role,
+        status: nextStatus === 'inactive' ? 'inactive' : 'active',
+        email: inv.email,
+        subscriptionStartDate: inv.subscriptionStartDate ?? ws.subscriptionStartDate,
+        subscriptionEndDate: inv.subscriptionEndDate ?? ws.subscriptionEndDate,
+        actorUid: actor.uid,
+      });
+    }
+    await writeAuditLog({
+      user: actor,
+      actionType: nextStatus === 'active' ? 'Aktifkan Workspace Mitra' : 'Nonaktifkan Workspace Mitra',
+      module: 'users',
+      targetId: tid,
+      description: `${nextStatus === 'active' ? 'Mengaktifkan' : 'Menonaktifkan'} workspace mitra "${ws.workspaceName}".`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `workspaces/${tid}`);
+  }
+}
+
+export async function removePartnerWorkspace(ws: WorkspaceRecord, actor: UserAccount): Promise<void> {
+  const tid = getEffectiveTenantId(ws.tenantId);
+  if (tid === DEFAULT_TENANT_ID) {
+    throw new Error('Workspace utama tidak dapat dihapus.');
+  }
+  try {
+    try {
+      const invSnap = await getDocs(
+        query(collection(db, 'userInvites'), where('tenantId', '==', tid), limit(50))
+      );
+      for (const d of invSnap.docs) {
+        const inv = d.data() as UserInvite;
+        await deleteDoc(doc(db, 'userInvites', d.id));
+        await deleteLoginLookupsForIdentity({
+          normalizedPhone: inv.normalizedPhone,
+          partnerCode: inv.partnerCode,
+        });
+      }
+    } catch {
+      // ignore if none
+    }
+    await deleteLoginLookupsForIdentity({
+      normalizedPhone: ws.ownerPhone ? normalizePhoneNumber(ws.ownerPhone) : undefined,
+      partnerCode: ws.partnerCode ? normalizePartnerCode(ws.partnerCode) : undefined,
+    });
+    try {
+      await deleteDoc(doc(db, 'workspaces', tid, 'profile', 'default'));
+    } catch {
+      // ignore missing profile
+    }
+    await deleteDoc(doc(db, 'workspaces', tid));
+    await writeAuditLog({
+      user: actor,
+      actionType: 'Hapus Workspace Mitra',
+      module: 'users',
+      targetId: tid,
+      beforeSummary: `${ws.workspaceName} (${tid})`,
+      description: `Menghapus workspace mitra "${ws.workspaceName}" beserta undangan terkait.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `workspaces/${tid}`);
   }
 }
 

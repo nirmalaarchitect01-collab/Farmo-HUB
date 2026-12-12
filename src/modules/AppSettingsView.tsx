@@ -2,12 +2,19 @@ import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
+  Cloud,
   Download,
+  ExternalLink,
+  FileJson,
   FileSpreadsheet,
+  FolderOpen,
+  HardDrive,
   Laptop,
   Monitor,
   Moon,
   Palette,
+  RefreshCw,
+  RotateCcw,
   Save,
   Shield,
   Sliders,
@@ -15,6 +22,7 @@ import {
   Sun,
   Tablet,
   Trash2,
+  Unlink,
   Upload,
 } from 'lucide-react';
 import { IOS_SPRING_HERO } from '../lib/motion';
@@ -33,11 +41,13 @@ import {
   saveAppSettings,
   writeAuditLog,
 } from '../services/firestoreService';
+import { DriveBackupFile } from '../services/googleDriveService';
 import { AppSettings, ThemeMode, ViewportPreview } from '../types/ims';
 import { AppLogoMark } from '../components/layout/AppLogoMark';
 import { EditProfileModal } from '../components/layout/EditProfileModal';
+import { GoogleSignInButton } from '../components/layout/GoogleSignInButton';
 import { PWAInstallButton } from '../components/layout/PWAInstallButton';
-import { Modal, SearchableSelect, useToast } from '../components/ui/UiPrimitives';
+import { ConfirmModal, Modal, SearchableSelect, useToast } from '../components/ui/UiPrimitives';
 
 type MigrationTarget =
   | 'skip'
@@ -63,6 +73,19 @@ export function AppSettingsView() {
     investors,
     refreshAllData,
     isOverviewReadOnly,
+    driveConnected,
+    driveEmail,
+    driveConnecting,
+    driveBusy,
+    driveFolderUrl,
+    driveFiles,
+    connectGoogleDrive,
+    disconnectGoogleDrive,
+    refreshDriveFiles,
+    saveJsonBackupToDrive,
+    saveExcelBackupToDrive,
+    restoreFromDriveFile,
+    deleteFileFromDrive,
   } = useApp();
   const { pushToast } = useToast();
 
@@ -106,6 +129,98 @@ export function AppSettingsView() {
   const [resetEnd, setResetEnd] = useState('');
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resetting, setResetting] = useState(false);
+
+  // Personal Google Drive Confirm Modal Targets
+  const [overwriteDriveTarget, setOverwriteDriveTarget] = useState<DriveBackupFile | null>(null);
+  const [restoreDriveTarget, setRestoreDriveTarget] = useState<DriveBackupFile | null>(null);
+  const [deleteDriveTarget, setDeleteDriveTarget] = useState<DriveBackupFile | null>(null);
+
+  const formatDriveSize = (rawSize?: string) => {
+    const bytes = Number(rawSize || 0);
+    if (!Number.isFinite(bytes) || bytes <= 0) return '-';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const handleConnectDrive = async () => {
+    try {
+      await connectGoogleDrive();
+      pushToast('success', 'Google Drive pribadi berhasil terhubung untuk sesi ini.');
+    } catch (err) {
+      pushToast('error', 'Gagal menghubungkan Google Drive', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleDisconnectDrive = () => {
+    disconnectGoogleDrive();
+    pushToast('info', 'Koneksi Google Drive diputuskan dari sesi ini.');
+  };
+
+  const handleRefreshDrive = async () => {
+    try {
+      await refreshDriveFiles();
+      pushToast('success', 'Daftar file Google Drive diperbarui.');
+    } catch (err) {
+      pushToast('error', 'Gagal memuat daftar file Drive', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleSaveNewJsonToDrive = async () => {
+    try {
+      const file = await saveJsonBackupToDrive();
+      pushToast('success', `Cadangan JSON "${file.name}" tersimpan di Google Drive Anda.`);
+    } catch (err) {
+      pushToast('error', 'Gagal menyimpan cadangan JSON', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleSaveExcelToDrive = async () => {
+    try {
+      const file = await saveExcelBackupToDrive();
+      pushToast('success', `Laporan Excel "${file.name}" tersimpan di Google Drive Anda.`);
+    } catch (err) {
+      pushToast('error', 'Gagal menyimpan laporan Excel ke Drive', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleConfirmOverwriteDrive = async () => {
+    if (!overwriteDriveTarget) return;
+    try {
+      const file = await saveJsonBackupToDrive(overwriteDriveTarget.id);
+      pushToast('success', `File "${file.name}" berhasil diperbarui dengan data terbaru.`);
+      setOverwriteDriveTarget(null);
+    } catch (err) {
+      pushToast('error', 'Gagal menimpa file di Google Drive', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleConfirmRestoreDrive = async () => {
+    if (!restoreDriveTarget) return;
+    try {
+      const result = await restoreFromDriveFile(restoreDriveTarget.id);
+      pushToast(
+        'success',
+        `Pemulihan selesai (${result.restoredCount} data dipulihkan${
+          result.skippedCount > 0 ? `, ${result.skippedCount} dilewati` : ''
+        }).`
+      );
+      setRestoreDriveTarget(null);
+    } catch (err) {
+      pushToast('error', 'Gagal memulihkan data dari Google Drive', err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleConfirmDeleteDrive = async () => {
+    if (!deleteDriveTarget) return;
+    try {
+      await deleteFileFromDrive(deleteDriveTarget.id);
+      pushToast('success', `File "${deleteDriveTarget.name}" dihapus dari Google Drive.`);
+      setDeleteDriveTarget(null);
+    } catch (err) {
+      pushToast('error', 'Gagal menghapus file di Google Drive', err instanceof Error ? err.message : undefined);
+    }
+  };
 
   const handleUploadAppLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -739,6 +854,209 @@ export function AppSettingsView() {
         </div>
       </form>
 
+      {/* Personal Google Drive Storage & Sync */}
+      <div className="ios-glass-card rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="text-base font-bold flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-[#0C3B2E] dark:text-[#6D9773]" />
+              Penyimpanan &amp; Cadangan Google Drive Pribadi
+            </h2>
+            <p className="text-xs text-[#4A6357] dark:text-[#98B4A6]">
+              Simpan cadangan penuh data workspace Anda (JSON &amp; Excel) ke folder khusus di Google Drive akun pribadi Anda, tanpa mengganggu sesi login utama.
+            </p>
+          </div>
+          {driveConnected && !isOverviewReadOnly && (
+            <button
+              type="button"
+              onClick={handleDisconnectDrive}
+              disabled={driveBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DCE5DE] dark:border-[#1E3D31] text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Unlink className="w-3.5 h-3.5" />
+              Putuskan Koneksi Drive
+            </button>
+          )}
+        </div>
+
+        {isOverviewReadOnly ? (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300">
+            Fitur Google Drive Pribadi dinonaktifkan selama Mode Overview Mitra (baca saja). Kembali ke workspace Anda untuk mencadangkan atau memulihkan data Drive.
+          </div>
+        ) : !driveConnected ? (
+          <div className="p-4 rounded-2xl bg-[#F6F8F6] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1 text-xs">
+              <p className="font-semibold text-[#10241C] dark:text-[#ECF3EE] flex items-center gap-1.5">
+                <Cloud className="w-4 h-4 text-[#6D9773]" />
+                Hubungkan Google Drive Anda Kapan Saja
+              </p>
+              <p className="text-[#4A6357] dark:text-[#98B4A6]">
+                Meskipun Anda masuk dengan Username, Email/Password, No. HP, atau Kode Mitra, Anda tetap dapat menghubungkan akun Google pribadi di sini untuk menyimpan file ke folder{' '}
+                <strong>FARMO HUB - {settings.farmName}</strong>.
+              </p>
+            </div>
+            <div className="shrink-0">
+              <GoogleSignInButton
+                onClick={handleConnectDrive}
+                disabled={driveConnecting}
+                label={driveConnecting ? 'Menghubungkan Drive...' : 'Hubungkan Google Drive'}
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="p-3.5 rounded-2xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FolderOpen className="w-4 h-4 text-[#0C3B2E] dark:text-[#84B38B] shrink-0" />
+                <div className="min-w-0">
+                  <p className="font-bold text-[#10241C] dark:text-[#ECF3EE] truncate">
+                    Terhubung: {driveEmail || 'Akun Google Drive Pribadi'}
+                  </p>
+                  <p className="text-[11px] text-[#4A6357] dark:text-[#98B4A6] truncate">
+                    Folder Khusus: FARMO HUB - {settings.farmName}
+                  </p>
+                </div>
+              </div>
+              {driveFolderUrl && (
+                <a
+                  href={driveFolderUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] font-semibold text-[#0C3B2E] dark:text-[#84B38B] hover:opacity-90 whitespace-nowrap"
+                >
+                  <span>Buka Folder di Drive</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSaveNewJsonToDrive}
+                disabled={driveBusy}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                {driveBusy ? 'Memproses...' : 'Simpan Cadangan Data (JSON)'}
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveExcelToDrive}
+                disabled={driveBusy}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#DCE5DE] dark:border-[#1E3D31] bg-white dark:bg-[#0D1F18] text-xs font-semibold hover:bg-[#EDF2EE] dark:hover:bg-[#122A21] disabled:opacity-50"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-[#6D9773]" />
+                Simpan Laporan Excel (.xlsx)
+              </button>
+              <button
+                type="button"
+                onClick={handleRefreshDrive}
+                disabled={driveBusy}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DCE5DE] dark:border-[#1E3D31] text-xs font-medium hover:bg-[#EDF2EE] dark:hover:bg-[#122A21] disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${driveBusy ? 'animate-spin' : ''}`} />
+                Muat Ulang
+              </button>
+            </div>
+
+            {driveFiles.length === 0 ? (
+              <p className="text-xs text-[#4A6357] dark:text-[#98B4A6] py-3 border-t border-[#DCE5DE] dark:border-[#1E3D31]">
+                Belum ada file cadangan di folder Drive workspace ini. Klik &quot;Simpan Cadangan Data (JSON)&quot; atau &quot;Simpan Laporan Excel (.xlsx)&quot; untuk mulai mencadangkan.
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-[#DCE5DE] dark:border-[#1E3D31] rounded-xl">
+                <table className="w-full text-xs">
+                  <thead className="bg-[#EDF2EE] dark:bg-[#122A21] text-[#4A6357] dark:text-[#98B4A6]">
+                    <tr>
+                      <th className="px-3 py-2 text-left">Nama File</th>
+                      <th className="px-3 py-2 text-left">Terakhir Diubah</th>
+                      <th className="px-3 py-2 text-right">Ukuran</th>
+                      <th className="px-3 py-2 text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DCE5DE] dark:divide-[#1E3D31]">
+                    {driveFiles.map((file) => {
+                      const isJson =
+                        file.mimeType === 'application/json' ||
+                        file.name.toLowerCase().endsWith('.json');
+                      return (
+                        <tr key={file.id} className="hover:bg-[#F6F8F6] dark:hover:bg-[#122A21]/60">
+                          <td className="px-3 py-2 font-medium">
+                            <div className="flex items-center gap-2">
+                              {isJson ? (
+                                <FileJson className="w-3.5 h-3.5 text-[#0C3B2E] dark:text-[#6D9773] shrink-0" />
+                              ) : (
+                                <FileSpreadsheet className="w-3.5 h-3.5 text-[#BB8A52] shrink-0" />
+                              )}
+                              <span className="truncate max-w-[240px] sm:max-w-xs">{file.name}</span>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-[#4A6357] dark:text-[#98B4A6] tabular-nums whitespace-nowrap">
+                            {file.modifiedTime ? new Date(file.modifiedTime).toLocaleString('id-ID') : '-'}
+                          </td>
+                          <td className="px-3 py-2 text-right tabular-nums text-[#4A6357] dark:text-[#98B4A6]">
+                            {formatDriveSize(file.size)}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <div className="inline-flex items-center justify-end gap-1">
+                              {file.webViewLink && (
+                                <a
+                                  href={file.webViewLink}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="p-1.5 rounded-lg hover:bg-[#EDF2EE] dark:hover:bg-[#122A21]"
+                                  title="Buka File di Google Drive"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                </a>
+                              )}
+                              {isJson && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={driveBusy}
+                                    onClick={() => setOverwriteDriveTarget(file)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#DCE5DE] dark:border-[#1E3D31] text-[11px] font-semibold hover:bg-[#EDF2EE] dark:hover:bg-[#122A21] disabled:opacity-50"
+                                    title="Timpa file ini dengan snapshot data terbaru"
+                                  >
+                                    <Save className="w-3 h-3" />
+                                    Timpa
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={driveBusy}
+                                    onClick={() => setRestoreDriveTarget(file)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] text-[11px] font-semibold hover:opacity-90 disabled:opacity-50"
+                                    title="Pulihkan snapshot JSON ini ke workspace Anda"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    Pulihkan
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                disabled={driveBusy}
+                                onClick={() => setDeleteDriveTarget(file)}
+                                className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
+                                title="Hapus file dari Google Drive"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Excel Workbook Migration Wizard (Super Admin) */}
       {effectiveSuperAdmin && (
         <div className="ios-glass-card rounded-2xl p-5 space-y-4">
@@ -993,6 +1311,37 @@ export function AppSettingsView() {
       </Modal>
 
       <EditProfileModal open={profileModalOpen} onClose={() => setProfileModalOpen(false)} />
+
+      <ConfirmModal
+        open={Boolean(overwriteDriveTarget)}
+        onClose={() => setOverwriteDriveTarget(null)}
+        onConfirm={handleConfirmOverwriteDrive}
+        title="Perbarui File Cadangan Google Drive"
+        message={`Timpa isi file "${overwriteDriveTarget?.name || ''}" di Google Drive Anda dengan snapshot data workspace terbaru saat ini?`}
+        confirmLabel="Timpa & Simpan"
+        loading={driveBusy}
+      />
+
+      <ConfirmModal
+        open={Boolean(restoreDriveTarget)}
+        onClose={() => setRestoreDriveTarget(null)}
+        onConfirm={handleConfirmRestoreDrive}
+        title="Pulihkan Data dari Google Drive"
+        message={`Pulihkan data workspace dari cadangan "${restoreDriveTarget?.name || ''}" ke Firestore workspace Anda? Data yang sudah ada dengan ID sama akan diperbarui, sedangkan entri jurnal yang sudah dikunci tetap dipertahankan.`}
+        confirmLabel="Pulihkan ke Workspace"
+        loading={driveBusy}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteDriveTarget)}
+        onClose={() => setDeleteDriveTarget(null)}
+        onConfirm={handleConfirmDeleteDrive}
+        title="Hapus File Google Drive"
+        message={`Hapus permanen file "${deleteDriveTarget?.name || ''}" dari Google Drive pribadi Anda?`}
+        confirmLabel="Hapus File"
+        danger
+        loading={driveBusy}
+      />
     </div>
   );
 }

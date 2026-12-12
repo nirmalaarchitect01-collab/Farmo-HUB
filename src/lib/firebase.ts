@@ -1,5 +1,11 @@
 import { getApps, initializeApp } from 'firebase/app';
-import { type Auth, getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  type Auth,
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -68,6 +74,59 @@ export function getSecondaryAuth(): Auth {
   const existing = getApps().find((a) => a.name === 'userProvisioner');
   const provisionerApp = existing || initializeApp(resolvedFirebaseConfig, 'userProvisioner');
   return getAuth(provisionerApp);
+}
+
+export const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveAccountEmail: string | null = null;
+
+export function getDriveOAuthAuth(): Auth {
+  const existing = getApps().find((a) => a.name === 'googleDriveConnector');
+  const driveApp = existing || initializeApp(resolvedFirebaseConfig, 'googleDriveConnector');
+  return getAuth(driveApp);
+}
+
+export function getCachedDriveSession(): { accessToken: string | null; email: string | null } {
+  return {
+    accessToken: cachedDriveAccessToken,
+    email: cachedDriveAccountEmail,
+  };
+}
+
+export function clearDriveTokenCache(): void {
+  cachedDriveAccessToken = null;
+  cachedDriveAccountEmail = null;
+}
+
+export async function connectGoogleDriveInMemory(): Promise<{
+  accessToken: string;
+  email: string;
+}> {
+  const driveAuth = getDriveOAuthAuth();
+  const provider = new GoogleAuthProvider();
+  for (const scope of GOOGLE_DRIVE_SCOPES) {
+    provider.addScope(scope);
+  }
+  provider.setCustomParameters({
+    prompt: 'consent select_account',
+    include_granted_scopes: 'true',
+  });
+  try {
+    const result = await signInWithPopup(driveAuth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Izin akses Google Drive tidak diterima. Silakan coba lagi dan centang izin Drive.');
+    }
+    cachedDriveAccessToken = credential.accessToken;
+    cachedDriveAccountEmail = result.user?.email || '';
+    return {
+      accessToken: cachedDriveAccessToken,
+      email: cachedDriveAccountEmail,
+    };
+  } finally {
+    await signOut(driveAuth).catch(() => undefined);
+  }
 }
 
 export interface ParsedFirebaseAuthError {
