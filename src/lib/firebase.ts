@@ -1,5 +1,5 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getApps, initializeApp } from 'firebase/app';
+import { type Auth, getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -64,6 +64,12 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+export function getSecondaryAuth(): Auth {
+  const existing = getApps().find((a) => a.name === 'userProvisioner');
+  const provisionerApp = existing || initializeApp(resolvedFirebaseConfig, 'userProvisioner');
+  return getAuth(provisionerApp);
+}
+
 export interface ParsedFirebaseAuthError {
   code: string;
   isUnauthorizedDomain: boolean;
@@ -105,6 +111,80 @@ export function parseFirebaseAuthError(error: unknown): ParsedFirebaseAuthError 
       isPopupBlocked: false,
       isPopupClosed: true,
       message: 'Jendela login Google ditutup sebelum proses masuk selesai.',
+    };
+  }
+
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: 'Email/username atau password tidak cocok. Periksa kembali lalu coba lagi.',
+    };
+  }
+
+  if (code === 'auth/invalid-email') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: 'Format email atau username tidak valid.',
+    };
+  }
+
+  if (code === 'auth/weak-password') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: 'Password terlalu lemah. Gunakan minimal 6 karakter.',
+    };
+  }
+
+  if (code === 'auth/email-already-in-use') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: 'Email atau username tersebut sudah terdaftar di sistem autentikasi.',
+    };
+  }
+
+  if (code === 'auth/too-many-requests') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: 'Terlalu banyak percobaan login gagal. Tunggu beberapa saat sebelum mencoba lagi.',
+    };
+  }
+
+  if (code === 'auth/requires-recent-login') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: 'Demi keamanan, silakan masukkan password saat ini atau login ulang sebelum mengubah password.',
+    };
+  }
+
+  if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupBlocked: false,
+      isPopupClosed: false,
+      message: 'EMAIL_AUTH_DISABLED::Metode login Email/Password belum diaktifkan di Firebase Console Authentication → Sign-in method.',
     };
   }
 

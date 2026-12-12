@@ -33,6 +33,17 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email is string;
     }
 
+    function isPasswordUser() {
+      return isSignedIn() &&
+        request.auth.token.firebase.sign_in_provider == 'password' &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() >= 3;
+    }
+
+    function isEmailAuthUser() {
+      return isVerifiedUser() || isPasswordUser();
+    }
+
     function authEmailLower() {
       return request.auth.token.email.lower();
     }
@@ -67,7 +78,7 @@ service cloud.firestore {
 
     function isAuthIdentityValid() {
       return userExists() && (
-        isVerifiedUser() ||
+        isEmailAuthUser() ||
         (('authMode' in userDoc()) && userDoc().authMode == 'direct_lookup')
       );
     }
@@ -195,9 +206,10 @@ service cloud.firestore {
 
     function isValidUserDoc(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'permissions', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'themeMode', 'themeColors', 'role', 'status', 'tenantId', 'workspaceName', 'restrictedToGrantedModules', 'inviteId', 'authMode', 'claimedLookupId', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'lastLoginAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'username', 'displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'themeMode', 'themeColors', 'role', 'status', 'tenantId', 'workspaceName', 'restrictedToGrantedModules', 'inviteId', 'authMode', 'claimedLookupId', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'lastLoginAt', 'createdAt', 'updatedAt']) &&
         isStr(data.uid, 1, 128) &&
         isStr(data.email, 3, 200) &&
+        isOptStr(data, 'username', 64) &&
         isStr(data.displayName, 1, 160) &&
         isOptStr(data, 'phoneNumber', 32) &&
         isOptStr(data, 'normalizedPhone', 32) &&
@@ -211,7 +223,7 @@ service cloud.firestore {
         isOptStr(data, 'workspaceName', 160) &&
         isOptBool(data, 'restrictedToGrantedModules') &&
         isOptStr(data, 'inviteId', 128) &&
-        (!('authMode' in data) || data.authMode in ['google', 'direct_lookup']) &&
+        (!('authMode' in data) || data.authMode in ['google', 'email_password', 'direct_lookup']) &&
         isOptStr(data, 'claimedLookupId', 128) &&
         isOptStr(data, 'subscriptionStartDate', 20) &&
         isOptStr(data, 'subscriptionEndDate', 20) &&
@@ -225,8 +237,9 @@ service cloud.firestore {
 
     function isValidInvite(data) {
       return data.keys().hasAll(['email', 'displayName', 'role', 'status', 'permissions', 'invitedByUid', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['email', 'displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'tenantId', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'authMode', 'claimedLookupId', 'notifiedAt', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'invitedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'username', 'displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'tenantId', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'authMode', 'claimedLookupId', 'notifiedAt', 'subscriptionStartDate', 'subscriptionEndDate', 'subscriptionStartAt', 'subscriptionEndAt', 'permissions', 'invitedByUid', 'createdAt', 'updatedAt']) &&
         isStr(data.email, 0, 200) &&
+        isOptStr(data, 'username', 64) &&
         (data.email.size() >= 3 ||
          (('normalizedPhone' in data) && data.normalizedPhone is string && data.normalizedPhone.size() >= 8) ||
          (('partnerCode' in data) && data.partnerCode is string && data.partnerCode.size() >= 3)) &&
@@ -241,7 +254,7 @@ service cloud.firestore {
         isOptStr(data, 'workspaceName', 160) &&
         isOptStr(data, 'invitedByTenantId', 128) &&
         isOptBool(data, 'restrictedToGrantedModules') &&
-        (!('authMode' in data) || data.authMode in ['google', 'direct_lookup']) &&
+        (!('authMode' in data) || data.authMode in ['google', 'email_password', 'direct_lookup']) &&
         isOptStr(data, 'claimedLookupId', 128) &&
         isOptStr(data, 'notifiedAt', 64) &&
         isOptStr(data, 'subscriptionStartDate', 20) &&
@@ -313,18 +326,19 @@ service cloud.firestore {
 
     function isValidWorkspaceMember(data) {
       return data.keys().hasAll(['uid', 'tenantId', 'displayName', 'role', 'status', 'permissions', 'updatedBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'tenantId', 'email', 'displayName', 'phoneNumber', 'partnerCode', 'role', 'status', 'restrictedToGrantedModules', 'authMode', 'permissions', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'tenantId', 'email', 'username', 'displayName', 'phoneNumber', 'partnerCode', 'role', 'status', 'restrictedToGrantedModules', 'authMode', 'permissions', 'updatedBy', 'createdAt', 'updatedAt']) &&
         isStr(data.uid, 1, 128) &&
         isStr(data.tenantId, 2, 128) &&
         data.tenantId != 'default' &&
         isOptStr(data, 'email', 200) &&
+        isOptStr(data, 'username', 64) &&
         isStr(data.displayName, 1, 160) &&
         isOptStr(data, 'phoneNumber', 32) &&
         isOptStr(data, 'partnerCode', 32) &&
         data.role in ['Super Admin', 'Admin', 'Finance', 'Pengelola', 'Investor'] &&
         data.status in ['active', 'inactive'] &&
         isOptBool(data, 'restrictedToGrantedModules') &&
-        (!('authMode' in data) || data.authMode in ['google', 'direct_lookup']) &&
+        (!('authMode' in data) || data.authMode in ['google', 'email_password', 'direct_lookup']) &&
         data.permissions is map &&
         isStr(data.updatedBy, 1, 128) &&
         data.createdAt is timestamp &&
@@ -841,12 +855,23 @@ service cloud.firestore {
       allow create: if isValidId(uid) && isSignedIn() && isValidUserDoc(incoming()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time && (
           isDefaultSuperAdmin() ||
+          (isDefaultPengelola() &&
+           incoming().role == 'Super Admin' &&
+           docTenant(incoming()) != 'default' &&
+           ('restrictedToGrantedModules' in incoming()) &&
+           incoming().restrictedToGrantedModules == true) ||
+          (!isDefaultTenant() &&
+           isSuperAdmin() &&
+           hasPerm('users', 'create') &&
+           docTenant(incoming()) == userTenant() &&
+           incoming().role != 'Super Admin') ||
           (
-            isVerifiedUser() &&
+            isEmailAuthUser() &&
             request.auth.uid == uid &&
             incoming().uid == request.auth.uid &&
             incoming().email.lower() == authEmailLower() && (
-              (!hasBootstrap() &&
+              (isVerifiedUser() &&
+               !hasBootstrap() &&
                existsAfter(bootstrapPath()) &&
                getAfter(bootstrapPath()).data.superAdminUid == request.auth.uid &&
                incoming().role == 'Super Admin' &&
@@ -855,8 +880,13 @@ service cloud.firestore {
               ('inviteId' in incoming() &&
                isValidId(incoming().inviteId) &&
                exists(/databases/$(database)/documents/userInvites/$(incoming().inviteId)) &&
+               (isVerifiedUser() ||
+                (isPasswordUser() &&
+                 ('authMode' in get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data) &&
+                 get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.authMode == 'email_password')) &&
                (get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email.lower() == authEmailLower() ||
-                (get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email == '' &&
+                (isVerifiedUser() &&
+                 get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email == '' &&
                  getAfter(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email.lower() == authEmailLower() &&
                  getAfter(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.status == 'claimed')) &&
                get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.status == 'active' &&
@@ -914,13 +944,13 @@ service cloud.firestore {
            incoming().status == 'active' &&
            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'authMode', 'claimedLookupId', 'status', 'role', 'workspaceName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'permissions', 'lastLoginAt', 'updatedAt'])) ||
           (isDefaultSuperAdmin() && (docTenant(existing()) == 'default' || (existing().role == 'Super Admin' && docTenant(existing()) != 'default')) &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'authMode', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
           (isDefaultPengelola() && existing().role == 'Super Admin' && docTenant(existing()) != 'default' &&
            incoming().role == 'Super Admin' && incoming().restrictedToGrantedModules == true &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'status', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'status', 'authMode', 'workspaceName', 'restrictedToGrantedModules', 'permissions', 'updatedAt'])) ||
           (!isDefaultTenant() && isSuperAdmin() && hasPerm('users', 'edit') &&
            docTenant(existing()) == userTenant() && existing().role != 'Super Admin' && incoming().role != 'Super Admin' &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'permissions', 'updatedAt']))
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'photoURL', 'role', 'status', 'authMode', 'permissions', 'updatedAt']))
         );
       allow delete: if isValidId(uid) && uid != request.auth.uid && isAuthIdentityValid() && (
         (isDefaultSuperAdmin() && (docTenant(existing()) != 'default' || existing().role != 'Super Admin')) ||
@@ -932,12 +962,14 @@ service cloud.firestore {
     match /userInvites/{inviteId} {
       allow get: if isValidId(inviteId) && isSignedIn() && (
         (isVerifiedUser() && (resource.data.email.lower() == authEmailLower() || (resource.data.email == '' && resource.data.status == 'active'))) ||
+        (isPasswordUser() && resource.data.email.lower() == authEmailLower() && ('authMode' in resource.data) && resource.data.authMode == 'email_password') ||
         (resource.data.status in ['active', 'claimed'] && (('normalizedPhone' in resource.data && resource.data.normalizedPhone != '') || ('partnerCode' in resource.data && resource.data.partnerCode != ''))) ||
         (isDefaultTenant() && (hasPerm('users', 'view') || isDefaultPengelola())) ||
         (!isDefaultTenant() && hasPerm('users', 'view') && docTenant(existing()) == userTenant())
       );
       allow list: if isSignedIn() && (
         (isVerifiedUser() && resource.data.email.lower() == authEmailLower()) ||
+        (isPasswordUser() && resource.data.email.lower() == authEmailLower() && ('authMode' in resource.data) && resource.data.authMode == 'email_password') ||
         (isDefaultTenant() && (hasPerm('users', 'view') || isDefaultPengelola())) ||
         (!isDefaultTenant() && hasPerm('users', 'view') && resource.data.tenantId == userTenant())
       );
@@ -951,7 +983,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         docTenant(incoming()) == docTenant(existing()) && (
-          (isVerifiedUser() &&
+          ((isVerifiedUser() || (isPasswordUser() && ('authMode' in existing()) && existing().authMode == 'email_password')) &&
            existing().email.lower() == authEmailLower() &&
            incoming().email == existing().email &&
            existing().status == 'active' &&
@@ -987,7 +1019,7 @@ service cloud.firestore {
           (inviteCanBeManagedByActor(existing()) &&
            incoming().email == existing().email &&
            (existing().role != 'Super Admin' || incoming().role == 'Super Admin') &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'notifiedAt', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'permissions', 'updatedAt']))
+           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'phoneNumber', 'normalizedPhone', 'partnerCode', 'role', 'status', 'approvalStatus', 'authMode', 'notifiedAt', 'workspaceName', 'invitedByTenantId', 'restrictedToGrantedModules', 'permissions', 'updatedAt']))
         );
       allow delete: if isValidId(inviteId) && isAuthIdentityValid() && (
         (isDefaultSuperAdmin() && (docTenant(existing()) == 'default' || existing().role == 'Super Admin')) ||
@@ -1020,7 +1052,7 @@ service cloud.firestore {
            incoming().diff(existing()).affectedKeys().hasOnly(['targetUid', 'status', 'emailRequired', 'emailHintMasked', 'updatedBy', 'updatedAt']) &&
            incoming().targetUid == request.auth.uid &&
            incoming().status == 'claimed' && (
-             (isVerifiedUser() && incoming().emailRequired == true) ||
+             (isEmailAuthUser() && incoming().emailRequired == true) ||
              (getAfter(userDocPath(request.auth.uid)).data.authMode == 'direct_lookup' && incoming().emailRequired == existing().emailRequired)
            ))
         );
@@ -1130,7 +1162,11 @@ service cloud.firestore {
       match /roles/{roleId} {
         allow get: if isValidId(roleId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
         allow list: if (isWorkspaceTenant(tenantId) && hasPerm('users', 'view')) || isDefaultSuperAdmin();
-        allow create: if isValidId(roleId) && isWorkspaceTenant(tenantId) && (hasPerm('users', 'create') || isWorkspaceOwner(tenantId)) &&
+        allow create: if isValidId(roleId) && (
+            (isWorkspaceTenant(tenantId) && (hasPerm('users', 'create') || isWorkspaceOwner(tenantId))) ||
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola()
+          ) &&
           isValidRoleConfig(incoming()) && incoming().updatedBy == request.auth.uid;
         allow update: if isValidId(roleId) && isWorkspaceTenant(tenantId) && (hasPerm('users', 'edit') || isWorkspaceOwner(tenantId)) &&
           isValidRoleConfig(incoming()) && incoming().updatedBy == request.auth.uid;
@@ -1140,7 +1176,11 @@ service cloud.firestore {
       match /roleChecklists/{checklistId} {
         allow get: if isValidId(checklistId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
         allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
-        allow create: if isValidId(checklistId) && isWorkspaceTenant(tenantId) && (hasPerm('users', 'create') || isWorkspaceOwner(tenantId)) &&
+        allow create: if isValidId(checklistId) && (
+            (isWorkspaceTenant(tenantId) && (hasPerm('users', 'create') || isWorkspaceOwner(tenantId))) ||
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola()
+          ) &&
           isValidRoleChecklist(incoming()) && incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time && incoming().updatedAt == request.time;
         allow update: if isValidId(checklistId) && isWorkspaceTenant(tenantId) && isValidRoleChecklist(incoming()) &&
@@ -1242,7 +1282,11 @@ service cloud.firestore {
       match /accounts/{accountId} {
         allow get: if isValidId(accountId) && ((isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('masterData', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin());
         allow list: if (isWorkspaceTenant(tenantId) && (hasPerm('journal', 'view') || hasPerm('masterData', 'view') || hasPerm('transactions', 'view'))) || isDefaultSuperAdmin();
-        allow create: if isValidId(accountId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidAccount(incoming()) &&
+        allow create: if isValidId(accountId) && (
+            (isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId))) ||
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola()
+          ) && isValidAccount(incoming()) &&
           incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
         allow update: if isValidId(accountId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidAccount(incoming()) &&
           incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
@@ -1382,7 +1426,11 @@ service cloud.firestore {
       match /products/{productId} {
         allow get: if isValidId(productId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
         allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
-        allow create: if isValidId(productId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidMasterData(incoming()) &&
+        allow create: if isValidId(productId) && (
+            (isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId))) ||
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola()
+          ) && isValidMasterData(incoming()) &&
           incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
         allow update: if isValidId(productId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
           incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
@@ -1393,7 +1441,11 @@ service cloud.firestore {
       match /masterData/{masterDataId} {
         allow get: if isValidId(masterDataId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
         allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
-        allow create: if isValidId(masterDataId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidMasterData(incoming()) &&
+        allow create: if isValidId(masterDataId) && (
+            (isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId))) ||
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola()
+          ) && isValidMasterData(incoming()) &&
           incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
         allow update: if isValidId(masterDataId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
           incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
@@ -1404,7 +1456,11 @@ service cloud.firestore {
       match /productionCycles/{cycleId} {
         allow get: if isValidId(cycleId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
         allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
-        allow create: if isValidId(cycleId) && isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId)) && isValidMasterData(incoming()) &&
+        allow create: if isValidId(cycleId) && (
+            (isWorkspaceTenant(tenantId) && (hasPerm('masterData', 'create') || isWorkspaceOwner(tenantId))) ||
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola()
+          ) && isValidMasterData(incoming()) &&
           incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
         allow update: if isValidId(cycleId) && isWorkspaceTenant(tenantId) && hasPerm('masterData', 'edit') && isValidMasterData(incoming()) &&
           incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
@@ -1436,7 +1492,11 @@ service cloud.firestore {
       match /appSettings/{settingId} {
         allow get: if isValidId(settingId) && (isWorkspaceTenant(tenantId) || isDefaultSuperAdmin());
         allow list: if isWorkspaceTenant(tenantId) || isDefaultSuperAdmin();
-        allow create: if isValidId(settingId) && isWorkspaceTenant(tenantId) && (hasPerm('settings', 'edit') || hasPerm('masterData', 'edit') || isWorkspaceOwner(tenantId)) && isValidAppSetting(incoming()) &&
+        allow create: if isValidId(settingId) && (
+            (isWorkspaceTenant(tenantId) && (hasPerm('settings', 'edit') || hasPerm('masterData', 'edit') || isWorkspaceOwner(tenantId))) ||
+            isDefaultSuperAdmin() ||
+            isDefaultPengelola()
+          ) && isValidAppSetting(incoming()) &&
           incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
         allow update: if isValidId(settingId) && isWorkspaceTenant(tenantId) && (hasPerm('settings', 'edit') || hasPerm('masterData', 'edit') || isWorkspaceOwner(tenantId)) && isValidAppSetting(incoming()) &&
           incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;

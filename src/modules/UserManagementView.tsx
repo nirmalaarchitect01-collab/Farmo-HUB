@@ -6,9 +6,11 @@ import {
   Edit2,
   ExternalLink,
   Eye,
+  EyeOff,
   Info,
   KeyRound,
   ListChecks,
+  Lock,
   MessageCircle,
   Phone,
   Plus,
@@ -23,11 +25,15 @@ import {
 import { deleteDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
 import {
+  formatLoginIdentityDisplay,
   formatPhoneDisplay,
   formatWhatsAppNumber,
   generatePartnerCode,
+  generateSecurePassword,
+  isInternalPlaceholderEmail,
   normalizePartnerCode,
 } from '../lib/authIdentifiers';
+import { firebaseProjectId } from '../lib/firebase';
 import { getEffectiveTenantId, isIsolatedTenant, tenantDoc } from '../lib/tenantDb';
 import {
   ALL_ACTIONS,
@@ -156,8 +162,11 @@ export function UserManagementView() {
 
   // Add / Invite User Modal state
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [showInvitePassword, setShowInvitePassword] = useState(false);
+  const [emailAuthGuideBanner, setEmailAuthGuideBanner] = useState(false);
   const [inviteForm, setInviteForm] = useState<{
     email: string;
+    password: string;
     phoneNumber: string;
     partnerCode: string;
     displayName: string;
@@ -167,6 +176,7 @@ export function UserManagementView() {
     permissions: PermissionMatrix;
   }>(() => ({
     email: '',
+    password: '',
     phoneNumber: '',
     partnerCode: '',
     displayName: '',
@@ -180,6 +190,8 @@ export function UserManagementView() {
   const [sharePromptTarget, setSharePromptTarget] = useState<{
     inviteId: string;
     email: string;
+    username?: string;
+    initialPassword?: string;
     phoneNumber?: string;
     partnerCode?: string;
     displayName: string;
@@ -430,6 +442,8 @@ export function UserManagementView() {
   const buildInviteShareDraft = (params: {
     inviteId: string;
     email: string;
+    username?: string;
+    initialPassword?: string;
     phoneNumber?: string;
     partnerCode?: string;
     displayName: string;
@@ -443,11 +457,24 @@ export function UserManagementView() {
     const workspaceLabel = params.isIsolated
       ? `Akun Super Admin Mitra: ${params.workspaceName || params.displayName}`
       : settings.farmName;
-    const subject = `[${settings.farmName}] Undangan Akses ${
+    const subject = `[${settings.farmName}] Informasi Akses ${
       params.isIsolated ? 'Super Admin Mitra' : `Akun (${params.role})`
     }`;
+    const hasSyntheticEmail = isInternalPlaceholderEmail(params.email);
+    const loginIdLabel = params.username
+      ? params.username
+      : hasSyntheticEmail
+      ? formatLoginIdentityDisplay(params.email, params.username).replace(/^@/, '')
+      : params.email;
     const loginOptions = [
-      params.email ? `- Email Google: ${params.email}` : '',
+      params.username
+        ? `- Username Login: ${params.username}`
+        : params.email && !hasSyntheticEmail
+        ? `- Email Login: ${params.email}`
+        : '',
+      params.initialPassword
+        ? `- Password Awal: ${params.initialPassword} (Segera ganti di menu Edit Profil setelah masuk)`
+        : '',
       params.phoneNumber ? `- Nomor HP (Login Langsung): ${params.phoneNumber}` : '',
       params.partnerCode ? `- Kode Mitra (Login Langsung): ${params.partnerCode}` : '',
     ].filter(Boolean);
@@ -469,7 +496,9 @@ export function UserManagementView() {
       '',
       `Langkah Masuk:`,
       `1. Buka aplikasi: ${origin}`,
-      params.partnerCode
+      params.initialPassword
+        ? `2. Pilih tab "Email / Pass", masukkan ${params.username ? `username "${loginIdLabel}"` : `email "${params.email}"`} beserta password di atas, lalu klik "Masuk Tanpa Google".`
+        : params.partnerCode
         ? `2. Pilih tab "Kode Mitra" lalu masukkan kode "${params.partnerCode}" (atau tab "Nomor HP"), lalu klik "Masuk Langsung Tanpa Google".`
         : params.phoneNumber
         ? `2. Pilih tab "Nomor HP" lalu masukkan nomor "${params.phoneNumber}", lalu klik "Masuk Langsung Tanpa Google".`
@@ -488,8 +517,11 @@ export function UserManagementView() {
   };
 
   const handleOpenAddUser = () => {
+    setShowInvitePassword(false);
+    setEmailAuthGuideBanner(false);
     setInviteForm({
       email: '',
+      password: '',
       phoneNumber: '',
       partnerCode: '',
       displayName: '',
@@ -502,8 +534,11 @@ export function UserManagementView() {
   };
 
   const handleOpenAddPartnerAdmin = () => {
+    setShowInvitePassword(false);
+    setEmailAuthGuideBanner(false);
     setInviteForm({
       email: '',
+      password: '',
       phoneNumber: '',
       partnerCode: generatePartnerCode('Mitra'),
       displayName: '',
@@ -526,7 +561,19 @@ export function UserManagementView() {
       return;
     }
     if (!inviteForm.email.trim() && !inviteForm.phoneNumber.trim() && !inviteForm.partnerCode.trim()) {
-      pushToast('warning', 'Isi minimal satu identitas login: Email Google, Nomor HP, atau Kode Mitra.');
+      pushToast('warning', 'Isi minimal satu identitas login: Email / Username, Nomor HP, atau Kode Mitra.');
+      return;
+    }
+    if (inviteForm.password && inviteForm.password.length < 6) {
+      pushToast('warning', 'Password login minimal 6 karakter.');
+      return;
+    }
+    if (inviteForm.password && !inviteForm.email.trim()) {
+      pushToast('warning', 'Email atau Username wajib diisi jika menetapkan Password.');
+      return;
+    }
+    if (inviteForm.email.trim() && !inviteForm.email.includes('@') && !inviteForm.password) {
+      pushToast('warning', 'Login menggunakan Username (tanpa Email) wajib diberi Password minimal 6 karakter.');
       return;
     }
     if (isPartnerInvite && !inviteForm.workspaceName.trim()) {
@@ -534,6 +581,7 @@ export function UserManagementView() {
       return;
     }
     setSaving(true);
+    setEmailAuthGuideBanner(false);
     try {
       const effectivePerms = clampMatrixToActor(
         normalizePermissions(inviteForm.permissions, inviteForm.role)
@@ -541,6 +589,8 @@ export function UserManagementView() {
       const res = await inviteOrUpdateUser(
         {
           email: inviteForm.email,
+          password: inviteForm.password,
+          authMode: inviteForm.password ? 'email_password' : undefined,
           phoneNumber: inviteForm.phoneNumber,
           partnerCode: inviteForm.partnerCode,
           displayName: inviteForm.displayName,
@@ -553,22 +603,31 @@ export function UserManagementView() {
       );
       const displayPhone = res.normalizedPhone ? formatPhoneDisplay(res.normalizedPhone) : '';
       const identityLabel =
-        inviteForm.email.trim().toLowerCase() || res.partnerCode || displayPhone || inviteForm.displayName.trim();
+        (res.username ? `@${res.username}` : '') ||
+        res.email ||
+        res.partnerCode ||
+        displayPhone ||
+        inviteForm.displayName.trim();
       pushToast(
         'success',
         res.mode === 'updated_existing_user'
           ? `Akun ${identityLabel} diperbarui & diaktifkan langsung.`
+          : res.mode === 'created_email_password'
+          ? `Akun Email/Password ${identityLabel} aktif & siap digunakan tanpa Google.`
           : isPartnerInvite
           ? `Super Admin Mitra ${identityLabel} terdaftar dan siap digunakan.`
           : `Akun ${identityLabel} ditambahkan dan siap masuk langsung.`
       );
+      const transientPassword = inviteForm.password || undefined;
       setInviteOpen(false);
       await refreshAllData();
-      if (res.mode === 'invited') {
+      if (res.mode === 'invited' || res.mode === 'created_email_password') {
         setSharePromptTarget(
           buildInviteShareDraft({
             inviteId: res.inviteId,
-            email: inviteForm.email.trim().toLowerCase(),
+            email: res.email,
+            username: res.username || undefined,
+            initialPassword: transientPassword,
             phoneNumber: displayPhone,
             partnerCode: res.partnerCode,
             displayName: inviteForm.displayName.trim(),
@@ -580,7 +639,13 @@ export function UserManagementView() {
         );
       }
     } catch (err) {
-      pushToast('error', 'Gagal menyimpan pengguna', err instanceof Error ? err.message : undefined);
+      const rawMsg = err instanceof Error ? err.message : 'Terjadi kesalahan saat menyimpan akun.';
+      if (rawMsg.startsWith('EMAIL_AUTH_DISABLED::')) {
+        setEmailAuthGuideBanner(true);
+        pushToast('error', 'Provider Email/Password Belum Aktif', rawMsg.replace('EMAIL_AUTH_DISABLED::', ''));
+      } else {
+        pushToast('error', 'Gagal menyimpan pengguna', rawMsg);
+      }
     } finally {
       setSaving(false);
     }
@@ -1156,9 +1221,17 @@ export function UserManagementView() {
                           <tr key={p.uid} className="hover:bg-[#F6F8F6] dark:hover:bg-[#122A21]/60">
                             <td className="px-3 py-2">
                               <p className="font-semibold">{p.displayName}</p>
-                              <p className="text-[#4A6357] dark:text-[#98B4A6]">{p.email}</p>
-                              {(p.phoneNumber || p.partnerCode) && (
+                              <p className="text-[#4A6357] dark:text-[#98B4A6]">
+                                {formatLoginIdentityDisplay(p.email, p.username)}
+                              </p>
+                              {(p.phoneNumber || p.partnerCode || p.authMode) && (
                                 <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  {p.authMode === 'email_password' && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EDF2EE] dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-[10px] font-semibold text-[#0C3B2E] dark:text-[#84B38B]">
+                                      <Lock className="w-2.5 h-2.5" />
+                                      Email/Pass
+                                    </span>
+                                  )}
                                   {p.phoneNumber && (
                                     <span className="inline-flex items-center gap-1 text-[10px] text-[#4A6357] dark:text-[#98B4A6]">
                                       <Phone className="w-2.5 h-2.5" />
@@ -1323,9 +1396,9 @@ export function UserManagementView() {
 
       <DataTable
         data={usersList}
-        searchPlaceholder="Cari nama, email, no HP, kode mitra, atau role..."
+        searchPlaceholder="Cari nama, email, username, no HP, kode mitra, atau role..."
         searchFilter={(r, q) =>
-          [r.displayName, r.email, r.phoneNumber || '', r.partnerCode || '', r.role].some((v) =>
+          [r.displayName, r.email, r.username || '', r.phoneNumber || '', r.partnerCode || '', r.role].some((v) =>
             v.toLowerCase().includes(q)
           )
         }
@@ -1389,7 +1462,15 @@ export function UserManagementView() {
                 )}
                 <div className="text-xs min-w-0">
                   <p className="font-semibold truncate">{r.displayName}</p>
-                  <p className="text-[#4A6357] dark:text-[#98B4A6] truncate">{r.email}</p>
+                  <p className="text-[#4A6357] dark:text-[#98B4A6] truncate">
+                    {formatLoginIdentityDisplay(r.email, r.username)}
+                  </p>
+                  {r.authMode === 'email_password' && (
+                    <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] text-[10px] font-semibold text-[#0C3B2E] dark:text-[#84B38B]">
+                      <Lock className="w-2.5 h-2.5" />
+                      Password Aktif
+                    </span>
+                  )}
                 </div>
               </div>
             ),
@@ -1544,13 +1625,21 @@ export function UserManagementView() {
                   <tr key={inv.id} className="hover:bg-[#F6F8F6] dark:hover:bg-[#122A21]/60">
                     <td className="px-3 py-2 space-y-1">
                       <p className="text-xs">
-                        {inv.email || (
+                        {inv.email || inv.username ? (
+                          formatLoginIdentityDisplay(inv.email, inv.username)
+                        ) : (
                           <span className="italic text-[#4A6357] dark:text-[#98B4A6]">
                             Email terikat saat login pertama
                           </span>
                         )}
                       </p>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {inv.authMode === 'email_password' && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] text-[10px] font-semibold text-[#0C3B2E] dark:text-[#84B38B]">
+                            <Lock className="w-2.5 h-2.5" />
+                            Email/Pass
+                          </span>
+                        )}
                         {inv.phoneNumber && (
                           <span className="inline-flex items-center gap-1 text-[10px] text-[#4A6357] dark:text-[#98B4A6]">
                             <Phone className="w-2.5 h-2.5" />
@@ -1605,6 +1694,7 @@ export function UserManagementView() {
                                   buildInviteShareDraft({
                                     inviteId: inv.id,
                                     email: inv.email || '',
+                                    username: inv.username,
                                     phoneNumber: inv.phoneNumber || '',
                                     partnerCode: inv.partnerCode || '',
                                     displayName: inv.displayName,
@@ -1858,7 +1948,7 @@ export function UserManagementView() {
         subtitle={
           inviteForm.role === 'Super Admin' || inviteForm.workspaceMode === 'isolated'
             ? 'Akun mitra memiliki workspace dan pencatatan mandiri terisolasi yang dikelola oleh Super Admin.'
-            : 'Daftarkan Email Google, Nomor HP, dan/atau Kode Mitra agar pengguna dapat masuk langsung tanpa pop-up Google.'
+            : 'Buat akun Email/Username + Password (tanpa Google), atau daftarkan Nomor HP / Kode Mitra.'
         }
         maxWidthClass="max-w-4xl"
       >
@@ -1876,12 +1966,12 @@ export function UserManagementView() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1">Email Google (Opsional)</label>
+              <label className="block text-xs font-medium mb-1">Email / Username Login</label>
               <input
-                type="email"
+                type="text"
                 value={inviteForm.email}
                 onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
-                placeholder="mitra@gmail.com"
+                placeholder="mitra@email.com atau mitra_nisa"
                 className="w-full px-3 py-2 rounded-xl bg-[#F6F8F6] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]"
               />
             </div>
@@ -1933,7 +2023,47 @@ export function UserManagementView() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end p-3.5 rounded-xl bg-[#F6F8F6] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-end p-3.5 rounded-xl bg-[#F6F8F6] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
+            <div>
+              <label className="block text-xs font-medium mb-1">
+                Password Login Tanpa Google (Min. 6 karakter)
+              </label>
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <input
+                    type={showInvitePassword ? 'text' : 'password'}
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={inviteForm.password}
+                    onChange={(e) => setInviteForm({ ...inviteForm, password: e.target.value })}
+                    placeholder="Kosongkan jika pakai Google / No.HP / Kode"
+                    className="w-full pl-3 pr-9 py-2 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowInvitePassword((prev) => !prev)}
+                    aria-label={showInvitePassword ? 'Sembunyikan password' : 'Lihat password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#4A6357] dark:text-[#98B4A6]"
+                  >
+                    {showInvitePassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInviteForm({ ...inviteForm, password: generateSecurePassword(10) });
+                    setShowInvitePassword(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DCE5DE] dark:border-[#1E3D31] bg-white dark:bg-[#0D1F18] text-xs font-semibold hover:bg-[#EDF2EE] dark:hover:bg-[#122A21] whitespace-nowrap shrink-0"
+                >
+                  <Lock className="w-3.5 h-3.5 text-[#6D9773]" />
+                  Acak Password
+                </button>
+              </div>
+              <p className="mt-1 text-[10px] text-[#4A6357] dark:text-[#98B4A6]">
+                Wajib diisi jika Anda memasukkan Username (tanpa &quot;@&quot;) atau ingin login Email + Password tanpa Google.
+              </p>
+            </div>
             <div>
               <label className="block text-xs font-medium mb-1">Kode Mitra (Opsi Login Cepat)</label>
               <div className="flex items-center gap-2">
@@ -1962,11 +2092,31 @@ export function UserManagementView() {
                   Buat Otomatis
                 </button>
               </div>
+              <p className="mt-1 text-[10px] text-[#4A6357] dark:text-[#98B4A6]">
+                Pembuatan akun dengan Password berlangsung terpisah sehingga sesi login Anda tetap aman.
+              </p>
             </div>
-            <p className="text-[11px] text-[#4A6357] dark:text-[#98B4A6] leading-relaxed">
-              Isi minimal salah satu: Email Google, Nomor HP, atau Kode Mitra. Pengguna yang masuk lewat Nomor HP atau Kode Mitra langsung terautentikasi tanpa perlu verifikasi Google.
-            </p>
           </div>
+
+          {emailAuthGuideBanner && (
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300 space-y-1.5">
+              <p className="font-semibold">
+                Provider Email/Password Belum Diaktifkan di Firebase Console
+              </p>
+              <p className="text-[11px] text-[#4A6357] dark:text-[#98B4A6]">
+                Buka Firebase Console → Authentication → Sign-in method → klik Add new provider → pilih Email/Password → Enable → Save, lalu simpan ulang form ini.
+              </p>
+              <a
+                href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/providers`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] text-[11px] font-semibold"
+              >
+                <span>Buka Sign-in Method Firebase Console</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          )}
 
           {(inviteForm.role === 'Super Admin' || inviteForm.workspaceMode === 'isolated') && (
             <div className="p-3.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31]">
@@ -2393,7 +2543,9 @@ export function UserManagementView() {
             <div className="p-3 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] text-xs space-y-1">
               <p>
                 <strong>Penerima:</strong> {sharePromptTarget.displayName}{' '}
-                {sharePromptTarget.email ? `(${sharePromptTarget.email})` : ''}
+                {sharePromptTarget.email || sharePromptTarget.username
+                  ? `(${formatLoginIdentityDisplay(sharePromptTarget.email, sharePromptTarget.username)})`
+                  : ''}
               </p>
               <p>
                 <strong>Role:</strong> {sharePromptTarget.role}
@@ -2401,6 +2553,14 @@ export function UserManagementView() {
                   ? ` · Workspace: ${sharePromptTarget.workspaceName}`
                   : ''}
               </p>
+              {sharePromptTarget.initialPassword && (
+                <p>
+                  <strong>Password Login:</strong>{' '}
+                  <span className="tabular-nums font-bold text-[#0C3B2E] dark:text-[#84B38B]">
+                    {sharePromptTarget.initialPassword}
+                  </span>
+                </p>
+              )}
               {sharePromptTarget.phoneNumber && (
                 <p>
                   <strong>Nomor HP Login:</strong> {sharePromptTarget.phoneNumber}
@@ -2461,7 +2621,7 @@ export function UserManagementView() {
                     Kirim WhatsApp
                   </a>
                 )}
-                {sharePromptTarget.email && (
+                {sharePromptTarget.email && !isInternalPlaceholderEmail(sharePromptTarget.email) && (
                   <a
                     href={`mailto:${encodeURIComponent(sharePromptTarget.email)}?subject=${encodeURIComponent(sharePromptTarget.subject)}&body=${encodeURIComponent(sharePromptTarget.body)}`}
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DCE5DE] dark:border-[#1E3D31] text-xs font-medium"

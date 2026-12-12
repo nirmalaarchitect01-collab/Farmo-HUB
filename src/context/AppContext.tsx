@@ -24,12 +24,15 @@ import {
   tenantDoc,
 } from '../lib/tenantDb';
 import {
+  changeOwnPassword,
   claimFirstSuperAdmin,
   confirmAndClaimInvite,
   loginWithDirectIdentifier,
   lookupLoginAccess,
   resolveAuthenticatedUser,
   resolveInviteByLookupForSignedInUser,
+  sendResetPasswordForIdentifier,
+  signInWithEmailOrUsername,
   updateUserProfile,
   writeAuditLog,
 } from '../services/firestoreService';
@@ -113,6 +116,9 @@ interface AppContextValue {
   globalFilter: GlobalFilterState;
   setGlobalFilter: React.Dispatch<React.SetStateAction<GlobalFilterState>>;
   loginWithGoogle: () => Promise<void>;
+  loginWithEmailPassword: (identifier: string, password: string) => Promise<void>;
+  sendPasswordReset: (identifier: string) => Promise<{ sentTo: string }>;
+  changeMyPassword: (currentPassword: string, newPassword: string) => Promise<void>;
   loginWithIdentifierDirect: (type: LoginLookupType, rawValue: string) => Promise<void>;
   verifyLoginIdentifier: (type: LoginLookupType, rawValue: string) => Promise<LoginLookupRecord>;
   clearPendingLoginLookup: () => void;
@@ -744,6 +750,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await signInWithPopup(auth, googleProvider);
   };
 
+  const loginWithEmailPassword = async (identifier: string, password: string) => {
+    await signInWithEmailOrUsername(identifier, password);
+  };
+
+  const sendPasswordReset = async (identifier: string) => {
+    return sendResetPasswordForIdentifier(identifier);
+  };
+
+  const changeMyPassword = async (currentPassword: string, newPassword: string) => {
+    await changeOwnPassword(currentPassword, newPassword);
+  };
+
   const loginWithIdentifierDirect = async (type: LoginLookupType, rawValue: string) => {
     directLoginInFlightRef.current = true;
     try {
@@ -886,6 +904,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         globalFilter,
         setGlobalFilter,
         loginWithGoogle,
+        loginWithEmailPassword,
+        sendPasswordReset,
+        changeMyPassword,
         loginWithIdentifierDirect,
         verifyLoginIdentifier,
         clearPendingLoginLookup,

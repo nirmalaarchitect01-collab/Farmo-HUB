@@ -39,6 +39,7 @@ export interface ThemeColors {
 export interface UserAccount {
   uid: string;
   email: string;
+  username?: string;
   displayName: string;
   phoneNumber?: string;
   normalizedPhone?: string;
@@ -52,7 +53,7 @@ export interface UserAccount {
   workspaceName?: string;
   restrictedToGrantedModules?: boolean;
   inviteId?: string;
-  authMode?: 'google' | 'direct_lookup';
+  authMode?: 'google' | 'email_password' | 'direct_lookup';
   claimedLookupId?: string;
   permissions: PermissionMatrix;
   lastLoginAt?: unknown;
@@ -63,6 +64,7 @@ export interface UserAccount {
 export interface UserInvite {
   id: string;
   email: string;
+  username?: string;
   displayName: string;
   phoneNumber?: string;
   normalizedPhone?: string;
@@ -70,6 +72,7 @@ export interface UserInvite {
   role: RoleName;
   status: 'active' | 'inactive' | 'claimed';
   approvalStatus?: 'pending' | 'approved';
+  authMode?: 'google' | 'email_password' | 'direct_lookup';
   notifiedAt?: string;
   tenantId?: string;
   workspaceName?: string;
@@ -133,13 +136,14 @@ export interface WorkspaceMemberRecord {
   uid: string;
   tenantId: string;
   email?: string;
+  username?: string;
   displayName: string;
   phoneNumber?: string;
   partnerCode?: string;
   role: RoleName;
   status: 'active' | 'inactive';
   restrictedToGrantedModules?: boolean;
-  authMode?: 'google' | 'direct_lookup';
+  authMode?: 'google' | 'email_password' | 'direct_lookup';
   permissions: PermissionMatrix;
   updatedBy: string;
   createdAt?: unknown;

@@ -4,9 +4,12 @@ import {
   Check,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   Lock,
   LogOut,
+  Mail,
   MailCheck,
   Phone,
   RefreshCw,
@@ -14,7 +17,11 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useApp } from '../../context/AppContext';
-import { LoginLookupType, normalizePartnerCode } from '../../lib/authIdentifiers';
+import {
+  formatLoginIdentityDisplay,
+  LoginLookupType,
+  normalizePartnerCode,
+} from '../../lib/authIdentifiers';
 import { firebaseProjectId, parseFirebaseAuthError } from '../../lib/firebase';
 import { IOS_SPRING_HERO, IOS_SPRING_SNAPPY } from '../../lib/motion';
 import { ALL_MODULES } from '../../lib/rbac';
@@ -38,6 +45,8 @@ export function AuthGateScreen({
     pendingInvite,
     lookupMismatchMessage,
     loginWithGoogle,
+    loginWithEmailPassword,
+    sendPasswordReset,
     loginWithIdentifierDirect,
     clearPendingLoginLookup,
     claimInviteByIdentifier,
@@ -55,7 +64,18 @@ export function AuthGateScreen({
   const [copiedHost, setCopiedHost] = useState(false);
 
   // Multi-option login state
-  const [loginMethod, setLoginMethod] = useState<'google' | 'phone' | 'partnerCode'>('google');
+  const [loginMethod, setLoginMethod] = useState<
+    'emailPassword' | 'google' | 'phone' | 'partnerCode'
+  >('emailPassword');
+  const [emailOrUsername, setEmailOrUsername] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordInfo, setPasswordInfo] = useState<string | null>(null);
+  const [emailAuthGuide, setEmailAuthGuide] = useState(false);
+
   const [identifierInput, setIdentifierInput] = useState('');
   const [verifyingLookup, setVerifyingLookup] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
@@ -84,9 +104,54 @@ export function AuthGateScreen({
     }
   };
 
+  const handleEmailPasswordLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    setPasswordInfo(null);
+    setEmailAuthGuide(false);
+    setPasswordBusy(true);
+    try {
+      await loginWithEmailPassword(emailOrUsername, passwordInput);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Gagal masuk dengan Email / Username dan Password.';
+      if (msg.startsWith('EMAIL_AUTH_DISABLED::')) {
+        setEmailAuthGuide(true);
+        setPasswordError(msg.replace('EMAIL_AUTH_DISABLED::', ''));
+      } else {
+        setPasswordError(msg);
+      }
+    } finally {
+      setPasswordBusy(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    setPasswordError(null);
+    setPasswordInfo(null);
+    setEmailAuthGuide(false);
+    setResetBusy(true);
+    try {
+      const res = await sendPasswordReset(emailOrUsername);
+      const infoText = `Tautan reset password telah dikirim ke ${res.sentTo}. Periksa Inbox atau folder Spam.`;
+      setPasswordInfo(infoText);
+      pushToast('success', 'Email Reset Terkirim', infoText);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengirim tautan reset password.';
+      if (msg.startsWith('EMAIL_AUTH_DISABLED::')) {
+        setEmailAuthGuide(true);
+        setPasswordError(msg.replace('EMAIL_AUTH_DISABLED::', ''));
+      } else {
+        setPasswordError(msg);
+      }
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   const handleDirectIdentifierLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (loginMethod === 'google') return;
+    if (loginMethod === 'google' || loginMethod === 'emailPassword') return;
     setLookupError(null);
     setAnonAuthGuide(false);
     setVerifyingLookup(true);
@@ -107,11 +172,16 @@ export function AuthGateScreen({
     }
   };
 
-  const handleSwitchLoginMethod = (next: 'google' | 'phone' | 'partnerCode') => {
+  const handleSwitchLoginMethod = (
+    next: 'emailPassword' | 'google' | 'phone' | 'partnerCode'
+  ) => {
     setLoginMethod(next);
     setLookupError(null);
+    setPasswordError(null);
+    setPasswordInfo(null);
     setAnonAuthGuide(false);
-    if (next === 'google') {
+    setEmailAuthGuide(false);
+    if (next === 'google' || next === 'emailPassword') {
       clearPendingLoginLookup();
     }
   };
@@ -273,9 +343,10 @@ export function AuthGateScreen({
               </div>
 
               {/* iOS Segmented Tab Switcher */}
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl ios-glass-card border border-[#DCE5DE] dark:border-[#1E3D31]">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-2xl ios-glass-card border border-[#DCE5DE] dark:border-[#1E3D31]">
                 {(
                   [
+                    { id: 'emailPassword', label: 'Email / Pass' },
                     { id: 'google', label: 'Google' },
                     { id: 'phone', label: 'Nomor HP' },
                     { id: 'partnerCode', label: 'Kode Mitra' },
@@ -314,7 +385,122 @@ export function AuthGateScreen({
               )}
 
               <AnimatePresence mode="wait">
-                {loginMethod === 'google' ? (
+                {loginMethod === 'emailPassword' ? (
+                  <motion.form
+                    key="login-tab-email-password"
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={IOS_SPRING_SNAPPY}
+                    onSubmit={handleEmailPasswordLogin}
+                    className="space-y-3"
+                  >
+                    <div>
+                      <label className="flex items-center gap-1.5 text-xs font-semibold mb-1.5 text-[#10241C] dark:text-[#ECF3EE]">
+                        <Mail className="w-3.5 h-3.5 text-[#6D9773]" />
+                        Email atau Username
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={emailOrUsername}
+                        onChange={(e) => {
+                          setPasswordError(null);
+                          setPasswordInfo(null);
+                          setEmailAuthGuide(false);
+                          setEmailOrUsername(e.target.value);
+                        }}
+                        placeholder="nama@email.com atau username"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-white/85 dark:bg-[#0D1F18]/90 border border-[#DCE5DE] dark:border-[#1E3D31] text-sm focus:outline-none focus:ring-2 focus:ring-[#6D9773]/40"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="flex items-center gap-1.5 text-xs font-semibold text-[#10241C] dark:text-[#ECF3EE]">
+                          <Lock className="w-3.5 h-3.5 text-[#6D9773]" />
+                          Password
+                        </label>
+                        <button
+                          type="button"
+                          disabled={resetBusy || !emailOrUsername.trim()}
+                          onClick={handleForgotPassword}
+                          className="text-[11px] font-semibold text-[#0C3B2E] dark:text-[#6D9773] hover:underline disabled:opacity-50"
+                        >
+                          {resetBusy ? 'Mengirim...' : 'Lupa password?'}
+                        </button>
+                      </div>
+                      <div className="relative">
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete="current-password"
+                          value={passwordInput}
+                          onChange={(e) => {
+                            setPasswordError(null);
+                            setPasswordInfo(null);
+                            setEmailAuthGuide(false);
+                            setPasswordInput(e.target.value);
+                          }}
+                          placeholder="Minimal 6 karakter"
+                          className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-white/85 dark:bg-[#0D1F18]/90 border border-[#DCE5DE] dark:border-[#1E3D31] text-sm focus:outline-none focus:ring-2 focus:ring-[#6D9773]/40"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          aria-label={showPassword ? 'Sembunyikan password' : 'Lihat password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#4A6357] dark:text-[#98B4A6] hover:bg-[#EDF2EE] dark:hover:bg-[#122A21]"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                    {passwordError && (
+                      <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{passwordError}</span>
+                      </div>
+                    )}
+                    {passwordInfo && (
+                      <div className="p-2.5 rounded-xl bg-[#EDF2EE] dark:bg-[#122A21] border border-[#6D9773]/40 text-xs text-[#0C3B2E] dark:text-[#84B38B] flex items-start gap-2">
+                        <Check className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{passwordInfo}</span>
+                      </div>
+                    )}
+                    {emailAuthGuide && (
+                      <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 space-y-2 text-[11px] text-[#4A6357] dark:text-[#98B4A6]">
+                        <p className="font-semibold text-amber-800 dark:text-amber-300">
+                          Aktifkan Provider Email/Password (1 Kali)
+                        </p>
+                        <ol className="list-decimal list-inside space-y-0.5">
+                          <li>Buka Firebase Console → Authentication → Sign-in method</li>
+                          <li>Klik Add new provider → pilih Email/Password → Enable → Save</li>
+                          <li>Kembali ke halaman ini lalu klik Masuk Tanpa Google</li>
+                        </ol>
+                        <a
+                          href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/providers`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] font-semibold hover:opacity-90"
+                        >
+                          <span>Buka Sign-in Method Firebase Console</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={passwordBusy || !emailOrUsername.trim() || passwordInput.length < 6}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] text-sm font-semibold hover:opacity-90 transition-opacity disabled:opacity-50"
+                    >
+                      {passwordBusy ? 'Memverifikasi Akun...' : 'Masuk Tanpa Google'}
+                    </button>
+                    <p className="text-[11px] text-[#4A6357] dark:text-[#98B4A6] text-center">
+                      Gunakan Email atau Username beserta Password yang diberikan oleh Super Admin.
+                    </p>
+                  </motion.form>
+                ) : loginMethod === 'google' ? (
                   <motion.div
                     key="login-tab-google"
                     initial={{ opacity: 0, y: 6 }}
@@ -330,9 +516,10 @@ export function AuthGateScreen({
                       className="w-full"
                     />
                     <p className="text-[11px] text-center text-[#4A6357] dark:text-[#98B4A6]">
-                      Terdaftar dengan Nomor HP atau Kode Mitra? Pilih tab{' '}
-                      <span className="font-semibold text-[#10241C] dark:text-[#ECF3EE]">Nomor HP</span> atau{' '}
-                      <span className="font-semibold text-[#10241C] dark:text-[#ECF3EE]">Kode Mitra</span> untuk masuk langsung tanpa verifikasi Google.
+                      Tanpa akun Google? Pilih tab{' '}
+                      <span className="font-semibold text-[#10241C] dark:text-[#ECF3EE]">Email / Pass</span>,{' '}
+                      <span className="font-semibold text-[#10241C] dark:text-[#ECF3EE]">Nomor HP</span>, atau{' '}
+                      <span className="font-semibold text-[#10241C] dark:text-[#ECF3EE]">Kode Mitra</span>.
                     </p>
                   </motion.div>
                 ) : (
@@ -636,7 +823,7 @@ export function AuthGateScreen({
                   Akun Belum Terdaftar
                 </h2>
                 <p className="text-sm text-[#4A6357] dark:text-[#98B4A6]">
-                  Email <span className="font-medium text-[#10241C] dark:text-white">{firebaseUser.email}</span> belum tertaut ke undangan aktif. Jika Anda memiliki Nomor HP atau Kode Mitra dari Super Admin, aktivasi di bawah:
+                  Akun <span className="font-medium text-[#10241C] dark:text-white">{formatLoginIdentityDisplay(firebaseUser.email)}</span> belum tertaut ke undangan aktif. Jika Anda memiliki Nomor HP atau Kode Mitra dari Super Admin, aktivasi di bawah:
                 </p>
               </div>
 
@@ -751,7 +938,7 @@ export function AuthGateScreen({
                   Akses Ditangguhkan
                 </h2>
                 <p className="text-sm text-[#4A6357] dark:text-[#98B4A6]">
-                  {`Akun ${firebaseUser.email || ''} berstatus nonaktif. Silakan hubungi Super Admin untuk mengaktifkan kembali akses Anda.`}
+                  {`Akun ${formatLoginIdentityDisplay(firebaseUser.email)} berstatus nonaktif. Silakan hubungi Super Admin untuk mengaktifkan kembali akses Anda.`}
                 </p>
               </div>
               <button

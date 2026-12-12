@@ -16,8 +16,25 @@ import {
   deleteField,
   type DocumentReference,
 } from 'firebase/firestore';
-import { signInAnonymously, User } from 'firebase/auth';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  createUserWithEmailAndPassword,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  sendPasswordResetEmail,
+  signInAnonymously,
+  signInWithEmailAndPassword,
+  signOut,
+  updatePassword,
+  User,
+} from 'firebase/auth';
+import {
+  auth,
+  db,
+  getSecondaryAuth,
+  handleFirestoreError,
+  OperationType,
+  parseFirebaseAuthError,
+} from '../lib/firebase';
 import { setCachedAppBranding } from '../lib/branding';
 import {
   DEFAULT_TENANT_ID,
@@ -38,12 +55,14 @@ import {
   computeLoginLookupId,
   formatPhoneDisplay,
   generateSecureInviteId,
+  isInternalPlaceholderEmail,
   isValidPartnerCode,
   isValidPhoneNumber,
   LoginLookupType,
   maskEmailAddress,
   normalizePartnerCode,
   normalizePhoneNumber,
+  resolveEmailOrUsernameInput,
 } from '../lib/authIdentifiers';
 import {
   computeInvoiceStatusFromTransactions,
@@ -178,13 +197,14 @@ async function syncWorkspaceMemberDoc(params: {
   tenantId: string;
   uid: string;
   email?: string;
+  username?: string;
   displayName: string;
   phoneNumber?: string;
   partnerCode?: string;
   role: RoleName;
   status: 'active' | 'inactive';
   restrictedToGrantedModules?: boolean;
-  authMode?: 'google' | 'direct_lookup';
+  authMode?: 'google' | 'email_password' | 'direct_lookup';
   permissions: PermissionMatrix;
   actorUid: string;
 }): Promise<void> {
@@ -197,6 +217,7 @@ async function syncWorkspaceMemberDoc(params: {
       uid: clampStr(params.uid, 128),
       tenantId: tid,
       ...(params.email ? { email: clampStr(params.email, 200) } : {}),
+      ...(params.username ? { username: clampStr(params.username, 64) } : {}),
       displayName: clampStr(params.displayName, 160, 'Pengguna Mitra'),
       ...(params.phoneNumber ? { phoneNumber: clampStr(params.phoneNumber, 32) } : {}),
       ...(params.partnerCode ? { partnerCode: clampStr(params.partnerCode, 32) } : {}),
@@ -297,17 +318,20 @@ export async function seedDefaultSystemData(
   }
 
   // Roles
-  const roleNames: RoleName[] = ['Super Admin', 'Admin', 'Finance', 'Pengelola', 'Investor'];
-  for (const r of roleNames) {
-    const rId = `role_${r.toLowerCase().replace(/\s+/g, '_')}`;
-    batch.set(tenantDoc(effTenant, 'roles', rId), {
-      name: r,
-      description: `Matriks hak akses default untuk role ${r}`,
-      permissions: getDefaultPermissionsForRole(r),
-      updatedBy: uid,
-      updatedAt: serverTimestamp(),
-    });
-    opCount++;
+  const existingRoles = await getDocs(query(tenantCollection(effTenant, 'roles'), limit(2)));
+  if (existingRoles.empty) {
+    const roleNames: RoleName[] = ['Super Admin', 'Admin', 'Finance', 'Pengelola', 'Investor'];
+    for (const r of roleNames) {
+      const rId = `role_${r.toLowerCase().replace(/\s+/g, '_')}`;
+      batch.set(tenantDoc(effTenant, 'roles', rId), {
+        name: r,
+        description: `Matriks hak akses default untuk role ${r}`,
+        permissions: getDefaultPermissionsForRole(r),
+        updatedBy: uid,
+        updatedAt: serverTimestamp(),
+      });
+      opCount++;
+    }
   }
 
   // Accounts
@@ -628,7 +652,7 @@ async function syncLoginLookupRecords(params: {
   }
 
   const cleanEmail = (params.email || '').trim().toLowerCase();
-  const isSyntheticEmail = cleanEmail.endsWith('@direct.farmohub.local');
+  const isSyntheticEmail = isInternalPlaceholderEmail(cleanEmail);
 
   const basePayload: Record<string, unknown> = {
     inviteId: params.inviteId || '',
@@ -918,6 +942,110 @@ export async function loginWithDirectIdentifier(
   }
 }
 
+export async function provisionEmailPasswordAuthUser(
+  emailLower: string,
+  password: string
+): Promise<string> {
+  const secAuth = getSecondaryAuth();
+  try {
+    const cred = await createUserWithEmailAndPassword(secAuth, emailLower, password);
+    return cred.user.uid;
+  } catch (err) {
+    const parsed = parseFirebaseAuthError(err);
+    if (parsed.code === 'auth/email-already-in-use') {
+      try {
+        const existingCred = await signInWithEmailAndPassword(secAuth, emailLower, password);
+        return existingCred.user.uid;
+      } catch {
+        throw new Error(
+          'Email atau username ini sudah terdaftar di Firebase Auth dengan password berbeda. Gunakan email/username lain atau minta pengguna reset password.'
+        );
+      }
+    }
+    throw new Error(parsed.message);
+  } finally {
+    await signOut(secAuth).catch(() => undefined);
+  }
+}
+
+export async function signInWithEmailOrUsername(
+  rawIdentifier: string,
+  password: string
+): Promise<User> {
+  const resolved = resolveEmailOrUsernameInput(rawIdentifier);
+  if (!resolved.isValid || !resolved.authEmail) {
+    throw new Error(resolved.error || 'Format Email atau Username tidak valid.');
+  }
+  if (!password || password.length < 6) {
+    throw new Error('Password wajib diisi (minimal 6 karakter).');
+  }
+  try {
+    const cred = await signInWithEmailAndPassword(auth, resolved.authEmail, password);
+    return cred.user;
+  } catch (err) {
+    const parsed = parseFirebaseAuthError(err);
+    throw new Error(parsed.message);
+  }
+}
+
+export async function sendResetPasswordForIdentifier(
+  rawIdentifier: string
+): Promise<{ sentTo: string }> {
+  const resolved = resolveEmailOrUsernameInput(rawIdentifier);
+  if (!resolved.isValid || !resolved.authEmail) {
+    throw new Error(resolved.error || 'Masukkan alamat Email terdaftar terlebih dahulu.');
+  }
+  if (resolved.isSyntheticUsername || isInternalPlaceholderEmail(resolved.authEmail)) {
+    throw new Error(
+      'Akun login berbasis Username tidak memiliki email asli untuk reset mandiri. Silakan hubungi Super Admin untuk dibuatkan kredensial baru.'
+    );
+  }
+  try {
+    await sendPasswordResetEmail(auth, resolved.authEmail);
+    return { sentTo: resolved.authEmail };
+  } catch (err) {
+    const parsed = parseFirebaseAuthError(err);
+    throw new Error(parsed.message);
+  }
+}
+
+export async function changeOwnPassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.email) {
+    throw new Error('Sesi pengguna tidak ditemukan. Silakan masuk ulang terlebih dahulu.');
+  }
+  const usesPassword = currentUser.providerData?.some((p) => p.providerId === 'password');
+  if (!usesPassword) {
+    throw new Error('Akun ini login menggunakan Google atau Kode Mitra tanpa password.');
+  }
+  if (!currentPassword) {
+    throw new Error('Password saat ini wajib diisi untuk verifikasi.');
+  }
+  if (!newPassword || newPassword.length < 6) {
+    throw new Error('Password baru minimal 6 karakter.');
+  }
+  if (currentPassword === newPassword) {
+    throw new Error('Password baru harus berbeda dari password saat ini.');
+  }
+  try {
+    const credential = EmailAuthProvider.credential(currentUser.email, currentPassword);
+    await reauthenticateWithCredential(currentUser, credential);
+    await updatePassword(currentUser, newPassword);
+  } catch (err) {
+    const parsed = parseFirebaseAuthError(err);
+    if (
+      parsed.code === 'auth/invalid-credential' ||
+      parsed.code === 'auth/wrong-password'
+    ) {
+      throw new Error('Password saat ini tidak sesuai.');
+    }
+    throw new Error(parsed.message);
+  }
+}
+
 export async function resolveInviteByLookupForSignedInUser(
   firebaseUser: User,
   type: LoginLookupType,
@@ -1002,6 +1130,13 @@ export async function resolveAuthenticatedUser(
           lastLoginAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        if (isIsolatedTenant(userData) && userData.role === 'Super Admin') {
+          const effTid = getEffectiveTenantId(userData);
+          const settingsCheck = await getDoc(tenantDoc(effTid, 'appSettings', 'default'));
+          if (!settingsCheck.exists()) {
+            await seedDefaultSystemData(firebaseUser.uid, effTid, userData.workspaceName);
+          }
+        }
         await writeAuditLog({
           user: userData,
           actionType: 'Login',
@@ -1019,58 +1154,94 @@ export async function resolveAuthenticatedUser(
       return { state: 'uninvited', bootstrap };
     }
 
-    // 1. Check invitation by verified Google email
+    const isPasswordProvider =
+      Boolean(firebaseUser.providerData?.some((p) => p.providerId === 'password')) &&
+      !firebaseUser.emailVerified;
+
+    // 1. Check invitation by verified Google email or Email/Password invite
     const emailLower = (firebaseUser.email || '').toLowerCase();
     const inviteKey = emailToKey(emailLower);
-    let inviteSnap = await getDoc(doc(db, 'userInvites', inviteKey));
+    let inviteSnap = null as Awaited<ReturnType<typeof getDoc>> | null;
+    try {
+      const candidate = await getDoc(doc(db, 'userInvites', inviteKey));
+      if (candidate.exists()) {
+        inviteSnap = candidate;
+      }
+    } catch {
+      // password user reading non-email_password invite gets denied cleanly
+    }
 
-    if (!inviteSnap.exists()) {
-      const q = query(
-        collection(db, 'userInvites'),
-        where('email', '==', emailLower),
-        where('status', '==', 'active'),
-        limit(1)
-      );
-      const qSnap = await getDocs(q);
-      if (!qSnap.empty) {
-        inviteSnap = qSnap.docs[0];
+    if (!inviteSnap) {
+      try {
+        const q = isPasswordProvider
+          ? query(
+              collection(db, 'userInvites'),
+              where('email', '==', emailLower),
+              where('authMode', '==', 'email_password'),
+              where('status', '==', 'active'),
+              limit(1)
+            )
+          : query(
+              collection(db, 'userInvites'),
+              where('email', '==', emailLower),
+              where('status', '==', 'active'),
+              limit(1)
+            );
+        const qSnap = await getDocs(q);
+        if (!qSnap.empty) {
+          inviteSnap = qSnap.docs[0];
+        }
+      } catch {
+        // ignore if no matching invite readable
       }
     }
 
     // 2. Fallback: Check verified Nomor HP / Kode Mitra lookup selected during login
-    if (!inviteSnap.exists() && pendingLookup?.inviteId) {
+    if ((!inviteSnap || !inviteSnap.exists()) && pendingLookup?.inviteId) {
       if (pendingLookup.status === 'claimed' && pendingLookup.targetUid && pendingLookup.targetUid !== firebaseUser.uid) {
         return {
           state: 'uninvited',
           bootstrap,
-          lookupMismatchMessage: `Nomor HP / Kode Mitra yang Anda masukkan sudah terhubung ke akun Google ${pendingLookup.emailHintMasked || 'lain'}. Silakan keluar lalu login dengan akun Google tersebut.`,
+          lookupMismatchMessage: `Nomor HP / Kode Mitra yang Anda masukkan sudah terhubung ke akun ${pendingLookup.emailHintMasked || 'lain'}. Silakan keluar lalu login dengan akun tersebut.`,
         };
       }
-      const lookupInviteSnap = await getDoc(doc(db, 'userInvites', pendingLookup.inviteId));
-      if (lookupInviteSnap.exists()) {
-        const lookupInvData = lookupInviteSnap.data() as Omit<UserInvite, 'id'>;
-        if (lookupInvData.status === 'active') {
-          if (!lookupInvData.email || lookupInvData.email.toLowerCase() === emailLower) {
+      try {
+        const lookupInviteSnap = await getDoc(doc(db, 'userInvites', pendingLookup.inviteId));
+        if (lookupInviteSnap.exists()) {
+          const lookupInvData = lookupInviteSnap.data() as Omit<UserInvite, 'id'>;
+          if (lookupInvData.status === 'active') {
+            if (isPasswordProvider && lookupInvData.authMode !== 'email_password') {
+              return {
+                state: 'uninvited',
+                bootstrap,
+                lookupMismatchMessage:
+                  'Identitas ini bukan akun Email/Password. Silakan masuk dengan Google atau Nomor HP/Kode Mitra.',
+              };
+            }
+            if (!lookupInvData.email || lookupInvData.email.toLowerCase() === emailLower) {
+              return {
+                state: 'pending_approval',
+                pendingInvite: {
+                  id: lookupInviteSnap.id,
+                  ...lookupInvData,
+                  ...(lookupInvData.email === '' ? { claimedLookupId: pendingLookup.id } : {}),
+                },
+                bootstrap,
+              };
+            }
             return {
-              state: 'pending_approval',
-              pendingInvite: {
-                id: lookupInviteSnap.id,
-                ...lookupInvData,
-                ...(lookupInvData.email === '' ? { claimedLookupId: pendingLookup.id } : {}),
-              },
+              state: 'uninvited',
               bootstrap,
+              lookupMismatchMessage: `Nomor HP / Kode Mitra tersebut terdaftar khusus untuk akun ${maskEmailAddress(lookupInvData.email)}. Anda saat ini login sebagai ${emailLower}.`,
             };
           }
-          return {
-            state: 'uninvited',
-            bootstrap,
-            lookupMismatchMessage: `Nomor HP / Kode Mitra tersebut terdaftar khusus untuk akun Google ${maskEmailAddress(lookupInvData.email)}. Anda saat ini login sebagai ${emailLower}.`,
-          };
         }
+      } catch {
+        // permission denied for non-matching invite
       }
     }
 
-    if (!inviteSnap.exists()) {
+    if (!inviteSnap || !inviteSnap.exists()) {
       return { state: 'uninvited', bootstrap };
     }
 
@@ -1104,10 +1275,17 @@ export async function confirmAndClaimInvite(
   );
   const effTenantId = getEffectiveTenantId(invite);
   const isolated = effTenantId !== DEFAULT_TENANT_ID;
+  const isPasswordProvider = Boolean(
+    firebaseUser.providerData?.some((p) => p.providerId === 'password') && !firebaseUser.emailVerified
+  );
+  const effectiveAuthMode: 'google' | 'email_password' = isPasswordProvider
+    ? 'email_password'
+    : 'google';
 
   const newAccount: UserAccount = {
     uid: firebaseUser.uid,
     email: emailLower,
+    ...(invite.username ? { username: invite.username } : {}),
     displayName: safeDisplayName,
     ...(invite.phoneNumber ? { phoneNumber: invite.phoneNumber } : {}),
     ...(invite.normalizedPhone ? { normalizedPhone: invite.normalizedPhone } : {}),
@@ -1115,7 +1293,7 @@ export async function confirmAndClaimInvite(
     photoURL: (firebaseUser.photoURL || '').slice(0, 64000),
     role: invite.role,
     status: 'active',
-    authMode: 'google',
+    authMode: effectiveAuthMode,
     tenantId: effTenantId,
     ...(invite.workspaceName ? { workspaceName: invite.workspaceName } : {}),
     restrictedToGrantedModules: Boolean(invite.restrictedToGrantedModules ?? (isolated && invite.role === 'Super Admin')),
@@ -1155,7 +1333,7 @@ export async function confirmAndClaimInvite(
         targetUid: firebaseUser.uid,
         status: 'claimed',
         emailRequired: true,
-        emailHintMasked: maskEmailAddress(emailLower),
+        emailHintMasked: isInternalPlaceholderEmail(emailLower) ? '' : maskEmailAddress(emailLower),
         updatedBy: firebaseUser.uid,
         updatedAt: serverTimestamp(),
       });
@@ -1188,13 +1366,14 @@ export async function confirmAndClaimInvite(
         tenantId: effTenantId,
         uid: firebaseUser.uid,
         email: emailLower,
+        username: invite.username,
         displayName: safeDisplayName,
         phoneNumber: invite.phoneNumber,
         partnerCode: invite.partnerCode,
         role: invite.role,
         status: 'active',
         restrictedToGrantedModules: newAccount.restrictedToGrantedModules,
-        authMode: 'google',
+        authMode: effectiveAuthMode,
         permissions: newAccount.permissions,
         actorUid: firebaseUser.uid,
       });
@@ -2478,6 +2657,9 @@ export async function updateProfitSharingSnapshot(
 export async function inviteOrUpdateUser(
   params: {
     email?: string;
+    username?: string;
+    password?: string;
+    authMode?: 'google' | 'email_password';
     displayName: string;
     phoneNumber?: string;
     partnerCode?: string;
@@ -2488,13 +2670,38 @@ export async function inviteOrUpdateUser(
   },
   actor: UserAccount
 ): Promise<{
-  mode: 'updated_existing_user' | 'invited';
+  mode: 'updated_existing_user' | 'invited' | 'created_email_password';
   inviteId: string;
   tenantId: string;
   normalizedPhone: string;
   partnerCode: string;
+  email: string;
+  username: string;
 }> {
-  const emailLower = (params.email || '').trim().toLowerCase();
+  const rawIdentityInput = (params.email || params.username || '').trim();
+  const resolvedIdentity = rawIdentityInput
+    ? resolveEmailOrUsernameInput(rawIdentityInput)
+    : null;
+  if (resolvedIdentity && !resolvedIdentity.isValid) {
+    throw new Error(resolvedIdentity.error || 'Format Email atau Username tidak valid.');
+  }
+
+  const emailLower = resolvedIdentity?.authEmail || '';
+  const cleanUsername = resolvedIdentity?.username || '';
+  const rawPassword = params.password || '';
+  if (rawPassword && rawPassword.length < 6) {
+    throw new Error('Password login minimal 6 karakter.');
+  }
+  if (rawPassword && rawPassword.length > 128) {
+    throw new Error('Password maksimal 128 karakter.');
+  }
+  if (rawPassword && !emailLower) {
+    throw new Error('Email atau Username wajib diisi jika Anda menetapkan Password login.');
+  }
+  if (resolvedIdentity?.isSyntheticUsername && !rawPassword) {
+    throw new Error('Akun login berbasis Username (tanpa Email) wajib diberi Password minimal 6 karakter.');
+  }
+
   const cleanName = params.displayName.trim();
   const rawPhone = (params.phoneNumber || '').trim();
   const normalizedPhone = normalizePhoneNumber(rawPhone);
@@ -2504,9 +2711,6 @@ export async function inviteOrUpdateUser(
   if (!cleanName) {
     throw new Error('Nama Pengguna wajib diisi.');
   }
-  if (emailLower && (!emailLower.includes('@') || emailLower.length < 5)) {
-    throw new Error('Format Email Google tidak valid.');
-  }
   if (rawPhone && !isValidPhoneNumber(normalizedPhone)) {
     throw new Error('Format Nomor HP tidak valid. Masukkan minimal 9 digit angka (contoh: 081234567890).');
   }
@@ -2514,7 +2718,7 @@ export async function inviteOrUpdateUser(
     throw new Error('Format Kode Mitra tidak valid. Gunakan minimal 3 karakter huruf/angka (contoh: MTR-ABCD).');
   }
   if (!emailLower && !normalizedPhone && !cleanCode) {
-    throw new Error('Isi minimal salah satu identitas masuk: Email Google, Nomor HP, atau Kode Mitra.');
+    throw new Error('Isi minimal salah satu identitas masuk: Email / Username, Nomor HP, atau Kode Mitra.');
   }
 
   const actorTenant = getEffectiveTenantId(actor);
@@ -2528,6 +2732,11 @@ export async function inviteOrUpdateUser(
   if (isPartnerSuperAdmin && actorTenant !== DEFAULT_TENANT_ID) {
     throw new Error('Workspace mitra hanya dapat mengundang peran tim internal di dalam workspace sendiri.');
   }
+
+  const effectiveAuthMode: 'google' | 'email_password' =
+    rawPassword || resolvedIdentity?.isSyntheticUsername || params.authMode === 'email_password'
+      ? 'email_password'
+      : 'google';
 
   const normalizedPerms = normalizePermissions(params.permissions, params.role);
   const inviteId = emailLower ? emailToKey(emailLower) : generateSecureInviteId();
@@ -2553,7 +2762,7 @@ export async function inviteOrUpdateUser(
           actor.role !== 'Super Admin'
         ) {
           throw new Error(
-            'Email Google ini sudah terdaftar sebagai Super Admin atau di workspace lain. Gunakan email Google yang berbeda.'
+            'Email / username ini sudah terdaftar sebagai Super Admin atau di workspace lain. Gunakan identitas login yang berbeda.'
           );
         }
 
@@ -2566,6 +2775,7 @@ export async function inviteOrUpdateUser(
 
         await updateDoc(doc(db, 'users', existingDoc.id), {
           displayName: cleanName,
+          ...(cleanUsername ? { username: cleanUsername } : {}),
           phoneNumber: displayPhone,
           normalizedPhone,
           partnerCode: cleanCode,
@@ -2580,6 +2790,7 @@ export async function inviteOrUpdateUser(
             tenantId: actorTenant,
             uid: existingDoc.id,
             email: emailLower,
+            username: cleanUsername || existingUser.username,
             displayName: cleanName,
             phoneNumber: displayPhone,
             partnerCode: cleanCode,
@@ -2595,6 +2806,7 @@ export async function inviteOrUpdateUser(
         if (invSnap.exists()) {
           await updateDoc(ref, {
             displayName: cleanName,
+            ...(cleanUsername ? { username: cleanUsername } : {}),
             phoneNumber: displayPhone,
             normalizedPhone,
             partnerCode: cleanCode,
@@ -2635,6 +2847,8 @@ export async function inviteOrUpdateUser(
           tenantId: actorTenant,
           normalizedPhone,
           partnerCode: cleanCode,
+          email: emailLower,
+          username: cleanUsername || existingUser.username || '',
         };
       }
     }
@@ -2644,7 +2858,7 @@ export async function inviteOrUpdateUser(
     if (existingInviteData) {
       const existingByTenant = getEffectiveTenantId(existingInviteData.invitedByTenantId || DEFAULT_TENANT_ID);
       if (existingByTenant !== actorTenant) {
-        throw new Error('Email ini sudah memiliki undangan di workspace lain.');
+        throw new Error('Email / username ini sudah memiliki undangan di workspace lain.');
       }
     }
 
@@ -2660,17 +2874,218 @@ export async function inviteOrUpdateUser(
           : makeId('mitra'))
       : actorTenant;
 
+    // Direct Email/Username + Password provisioning via Secondary Firebase Auth (never logs out admin)
+    if (rawPassword && emailLower) {
+      const createdUid = await provisionEmailPasswordAuthUser(emailLower, rawPassword);
+      const existingUidSnap = await getDoc(doc(db, 'users', createdUid));
+      if (existingUidSnap.exists()) {
+        const existingUidUser = existingUidSnap.data() as UserAccount;
+        if (
+          existingUidUser.role === 'Super Admin' ||
+          getEffectiveTenantId(existingUidUser) !== targetTenantId
+        ) {
+          throw new Error('Akun autentikasi ini sudah terhubung dengan pengguna aktif di workspace lain.');
+        }
+      }
+
+      if (snap && snap.exists()) {
+        await updateDoc(ref, {
+          displayName: cleanName,
+          ...(cleanUsername ? { username: cleanUsername } : {}),
+          phoneNumber: displayPhone,
+          normalizedPhone,
+          partnerCode: cleanCode,
+          role: params.role,
+          status: 'claimed',
+          approvalStatus: 'approved',
+          authMode: 'email_password',
+          tenantId: targetTenantId,
+          workspaceName: cleanWorkspaceName,
+          invitedByTenantId: actorTenant,
+          restrictedToGrantedModules: isPartnerSuperAdmin,
+          permissions: normalizedPerms,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          email: emailLower,
+          ...(cleanUsername ? { username: cleanUsername } : {}),
+          displayName: cleanName,
+          phoneNumber: displayPhone,
+          normalizedPhone,
+          partnerCode: cleanCode,
+          role: params.role,
+          status: 'claimed',
+          approvalStatus: 'approved',
+          authMode: 'email_password',
+          tenantId: targetTenantId,
+          workspaceName: cleanWorkspaceName,
+          invitedByTenantId: actorTenant,
+          restrictedToGrantedModules: isPartnerSuperAdmin,
+          permissions: normalizedPerms,
+          invitedByUid: actor.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const activeAccountPayload = {
+        uid: createdUid,
+        email: emailLower,
+        ...(cleanUsername ? { username: cleanUsername } : {}),
+        displayName: cleanName,
+        ...(displayPhone ? { phoneNumber: displayPhone } : {}),
+        ...(normalizedPhone ? { normalizedPhone } : {}),
+        ...(cleanCode ? { partnerCode: cleanCode } : {}),
+        photoURL: '',
+        role: params.role,
+        status: 'active' as const,
+        authMode: 'email_password' as const,
+        tenantId: targetTenantId,
+        workspaceName: cleanWorkspaceName,
+        restrictedToGrantedModules: isPartnerSuperAdmin,
+        inviteId,
+        permissions: normalizedPerms,
+      };
+
+      if (existingUidSnap.exists()) {
+        await updateDoc(doc(db, 'users', createdUid), {
+          ...activeAccountPayload,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(doc(db, 'users', createdUid), {
+          ...activeAccountPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (isPartnerSuperAdmin) {
+        const wsRef = doc(db, 'workspaces', targetTenantId);
+        const wsSnap = await getDoc(wsRef);
+        if (wsSnap.exists()) {
+          await updateDoc(wsRef, {
+            workspaceName: cleanWorkspaceName,
+            ownerUid: createdUid,
+            ownerEmail: emailLower,
+            ownerPhone: displayPhone,
+            partnerCode: cleanCode,
+            status: 'active',
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(wsRef, {
+            tenantId: targetTenantId,
+            workspaceName: cleanWorkspaceName,
+            ownerUid: createdUid,
+            ownerEmail: emailLower,
+            ...(displayPhone ? { ownerPhone: displayPhone } : {}),
+            ...(cleanCode ? { partnerCode: cleanCode } : {}),
+            createdByUid: actor.uid,
+            status: 'active',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await syncWorkspaceProfileDoc({
+          tenantId: targetTenantId,
+          workspaceName: cleanWorkspaceName,
+          ownerUid: createdUid,
+          ownerEmail: emailLower,
+          ownerPhone: displayPhone,
+          partnerCode: cleanCode,
+          status: 'active',
+          actorUid: actor.uid,
+        });
+        await syncWorkspaceMemberDoc({
+          tenantId: targetTenantId,
+          uid: createdUid,
+          email: emailLower,
+          username: cleanUsername || undefined,
+          displayName: cleanName,
+          phoneNumber: displayPhone,
+          partnerCode: cleanCode,
+          role: params.role,
+          status: 'active',
+          restrictedToGrantedModules: true,
+          authMode: 'email_password',
+          permissions: normalizedPerms,
+          actorUid: actor.uid,
+        });
+        const wsSettingsSnap = await getDoc(tenantDoc(targetTenantId, 'appSettings', 'default'));
+        if (!wsSettingsSnap.exists()) {
+          await seedDefaultSystemData(actor.uid, targetTenantId, cleanWorkspaceName);
+        }
+      } else if (actorTenant !== DEFAULT_TENANT_ID) {
+        await syncWorkspaceMemberDoc({
+          tenantId: actorTenant,
+          uid: createdUid,
+          email: emailLower,
+          username: cleanUsername || undefined,
+          displayName: cleanName,
+          phoneNumber: displayPhone,
+          partnerCode: cleanCode,
+          role: params.role,
+          status: 'active',
+          restrictedToGrantedModules: false,
+          authMode: 'email_password',
+          permissions: normalizedPerms,
+          actorUid: actor.uid,
+        });
+      }
+
+      await syncLoginLookupRecords({
+        prevPhone: existingInviteData?.normalizedPhone,
+        nextPhone: normalizedPhone,
+        prevCode: existingInviteData?.partnerCode,
+        nextCode: cleanCode,
+        inviteId,
+        targetUid: createdUid,
+        tenantId: targetTenantId,
+        workspaceName: cleanWorkspaceName,
+        role: params.role,
+        status: 'claimed',
+        email: emailLower,
+        actorUid: actor.uid,
+      });
+
+      const identityLabel = [cleanUsername ? `@${cleanUsername}` : emailLower, displayPhone, cleanCode]
+        .filter(Boolean)
+        .join(' · ');
+      await writeAuditLog({
+        user: actor,
+        actionType: isPartnerSuperAdmin ? 'Buat Super Admin Mitra (Password)' : 'Buat Akun Email/Password',
+        module: 'users',
+        targetId: createdUid,
+        afterSummary: `${identityLabel} (${params.role}${isPartnerSuperAdmin ? ` · Workspace: ${cleanWorkspaceName}` : ''})`,
+        description: `Membuat dan mengaktifkan langsung akun login Email/Username & Password (${identityLabel}) sebagai ${params.role}.`,
+      });
+
+      return {
+        mode: 'created_email_password',
+        inviteId,
+        tenantId: targetTenantId,
+        normalizedPhone,
+        partnerCode: cleanCode,
+        email: emailLower,
+        username: cleanUsername,
+      };
+    }
+
     const initialStatus = 'active' as const;
 
     if (snap && snap.exists()) {
       await updateDoc(ref, {
         displayName: cleanName,
+        ...(cleanUsername ? { username: cleanUsername } : {}),
         phoneNumber: displayPhone,
         normalizedPhone,
         partnerCode: cleanCode,
         role: params.role,
         status: initialStatus,
         approvalStatus: 'pending',
+        authMode: effectiveAuthMode,
         tenantId: targetTenantId,
         workspaceName: cleanWorkspaceName,
         invitedByTenantId: actorTenant,
@@ -2681,6 +3096,7 @@ export async function inviteOrUpdateUser(
     } else {
       await setDoc(ref, {
         email: emailLower,
+        ...(cleanUsername ? { username: cleanUsername } : {}),
         displayName: cleanName,
         phoneNumber: displayPhone,
         normalizedPhone,
@@ -2688,6 +3104,7 @@ export async function inviteOrUpdateUser(
         role: params.role,
         status: initialStatus,
         approvalStatus: 'pending',
+        authMode: effectiveAuthMode,
         tenantId: targetTenantId,
         workspaceName: cleanWorkspaceName,
         invitedByTenantId: actorTenant,
@@ -2768,6 +3185,8 @@ export async function inviteOrUpdateUser(
       tenantId: targetTenantId,
       normalizedPhone,
       partnerCode: cleanCode,
+      email: emailLower,
+      username: cleanUsername,
     };
   } catch (err) {
     if (err instanceof Error && !err.message.startsWith('{')) {

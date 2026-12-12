@@ -208,3 +208,132 @@ export function generateSecureInviteId(): string {
     .join('');
   return `inv_${hex}`;
 }
+
+export const INTERNAL_USERNAME_DOMAIN = 'akun.farmohub.local';
+export const DIRECT_LOOKUP_DOMAIN = 'direct.farmohub.local';
+
+export function normalizeUsername(raw: string | undefined | null): string {
+  return (raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/\s+/g, '_')
+    .replace(/[^a-z0-9._-]/g, '')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 40);
+}
+
+export function isValidUsername(raw: string | undefined | null): boolean {
+  const clean = normalizeUsername(raw);
+  return /^[a-z0-9][a-z0-9._-]{2,39}$/.test(clean);
+}
+
+export function isInternalPlaceholderEmail(email: string | undefined | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  return (
+    clean.endsWith(`@${INTERNAL_USERNAME_DOMAIN}`) ||
+    clean.endsWith(`@${DIRECT_LOOKUP_DOMAIN}`)
+  );
+}
+
+export function formatLoginIdentityDisplay(
+  email: string | undefined | null,
+  username?: string | undefined | null
+): string {
+  const cleanUsername = normalizeUsername(username);
+  if (cleanUsername) return `@${cleanUsername}`;
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (!cleanEmail) return '';
+  if (cleanEmail.endsWith(`@${INTERNAL_USERNAME_DOMAIN}`)) {
+    return `@${cleanEmail.slice(0, -INTERNAL_USERNAME_DOMAIN.length - 1)}`;
+  }
+  if (cleanEmail.endsWith(`@${DIRECT_LOOKUP_DOMAIN}`)) {
+    return 'Akses Langsung (Tanpa Email)';
+  }
+  return cleanEmail;
+}
+
+export interface ResolvedEmailOrUsername {
+  authEmail: string;
+  username: string;
+  isSyntheticUsername: boolean;
+  isValid: boolean;
+  error?: string;
+}
+
+export function resolveEmailOrUsernameInput(
+  rawIdentifier: string | undefined | null
+): ResolvedEmailOrUsername {
+  const raw = (rawIdentifier || '').trim();
+  if (!raw) {
+    return {
+      authEmail: '',
+      username: '',
+      isSyntheticUsername: false,
+      isValid: false,
+      error: 'Email atau Username wajib diisi.',
+    };
+  }
+  if (raw.includes('@')) {
+    const clean = raw.toLowerCase();
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
+    if (!validEmail) {
+      return {
+        authEmail: clean,
+        username: '',
+        isSyntheticUsername: false,
+        isValid: false,
+        error: 'Format Email tidak valid (contoh: mitra@farmohub.id).',
+      };
+    }
+    if (clean.endsWith(`@${INTERNAL_USERNAME_DOMAIN}`)) {
+      const extracted = normalizeUsername(clean.slice(0, clean.indexOf('@')));
+      return {
+        authEmail: clean,
+        username: extracted,
+        isSyntheticUsername: true,
+        isValid: isValidUsername(extracted),
+      };
+    }
+    return {
+      authEmail: clean,
+      username: '',
+      isSyntheticUsername: false,
+      isValid: true,
+    };
+  }
+
+  const cleanUser = normalizeUsername(raw);
+  if (!isValidUsername(cleanUser)) {
+    return {
+      authEmail: '',
+      username: cleanUser,
+      isSyntheticUsername: true,
+      isValid: false,
+      error: 'Username minimal 3 karakter (hanya huruf, angka, titik, garis bawah, atau tanda hubung).',
+    };
+  }
+  return {
+    authEmail: `${cleanUser}@${INTERNAL_USERNAME_DOMAIN}`,
+    username: cleanUser,
+    isSyntheticUsername: true,
+    isValid: true,
+  };
+}
+
+const PASSWORD_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+
+export function generateSecurePassword(length = 10): string {
+  const len = Math.max(8, Math.min(24, length));
+  const bytes = new Uint8Array(len);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < len; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += PASSWORD_CHARS[bytes[i] % PASSWORD_CHARS.length];
+  }
+  return out;
+}

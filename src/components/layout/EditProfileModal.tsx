@@ -1,6 +1,21 @@
 import { useEffect, useState } from 'react';
-import { Camera, KeyRound, Moon, Palette, Phone, RotateCcw, Save, Shield, Sun, User } from 'lucide-react';
+import {
+  Camera,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Moon,
+  Palette,
+  Phone,
+  RotateCcw,
+  Save,
+  Shield,
+  Sun,
+  User,
+} from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { formatLoginIdentityDisplay } from '../../lib/authIdentifiers';
 import { DEFAULT_THEME_COLORS, THEME_PRESETS } from '../../lib/theme';
 import { ThemeColors, ThemeMode } from '../../types/ims';
 import { Modal, useToast } from '../ui/UiPrimitives';
@@ -50,6 +65,7 @@ export function EditProfileModal({
     setThemeMode,
     setThemeColors,
     updateMyProfile,
+    changeMyPassword,
   } = useApp();
   const { pushToast } = useToast();
 
@@ -59,12 +75,28 @@ export function EditProfileModal({
   const [localColors, setLocalColors] = useState<ThemeColors>(themeColors);
   const [saving, setSaving] = useState(false);
 
+  const [passwordSectionOpen, setPasswordSectionOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPasswords, setShowPasswords] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
+
+  const isPasswordAccount = Boolean(
+    firebaseUser?.providerData?.some((p) => p.providerId === 'password') ||
+      userAccount?.authMode === 'email_password'
+  );
+
   useEffect(() => {
     if (open && userAccount) {
       setDisplayName(userAccount.displayName || '');
       setPhotoURL(userAccount.photoURL || '');
       setLocalThemeMode(userAccount.themeMode || themeMode);
       setLocalColors(userAccount.themeColors || themeColors);
+      setPasswordSectionOpen(false);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
     }
   }, [open, userAccount, themeMode, themeColors]);
 
@@ -120,14 +152,44 @@ export function EditProfileModal({
     }
   };
 
+  const handleUpdatePassword = async () => {
+    if (!currentPassword) {
+      pushToast('warning', 'Masukkan password saat ini untuk verifikasi.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      pushToast('warning', 'Password baru minimal 6 karakter.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      pushToast('warning', 'Konfirmasi password baru tidak cocok.');
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      await changeMyPassword(currentPassword, newPassword);
+      pushToast('success', 'Password akun berhasil diperbarui.');
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordSectionOpen(false);
+    } catch (err) {
+      pushToast('error', 'Gagal mengganti password', err instanceof Error ? err.message : undefined);
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
   if (!userAccount) return null;
+
+  const identityText = formatLoginIdentityDisplay(userAccount.email, userAccount.username);
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="Edit Profil & Tema Tampilan"
-      subtitle={`${userAccount.email} · Role: ${userAccount.role}`}
+      subtitle={`${identityText} · Role: ${userAccount.role}`}
       maxWidthClass="max-w-xl"
     >
       <form onSubmit={handleSave} className="space-y-5 text-sm">
@@ -198,12 +260,18 @@ export function EditProfileModal({
           />
         </div>
 
-        {(userAccount.phoneNumber || userAccount.partnerCode) && (
+        {(userAccount.username || userAccount.phoneNumber || userAccount.partnerCode) && (
           <div className="p-3.5 rounded-2xl bg-[#F6F8F6] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] space-y-2">
             <p className="text-[11px] font-semibold text-[#4A6357] dark:text-[#98B4A6]">
               Opsi Identitas Login Terdaftar
             </p>
             <div className="flex flex-wrap items-center gap-2">
+              {userAccount.username && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs font-semibold text-[#0C3B2E] dark:text-[#84B38B]">
+                  <User className="w-3.5 h-3.5" />
+                  @{userAccount.username}
+                </span>
+              )}
               {userAccount.phoneNumber && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31] text-xs font-medium">
                   <Phone className="w-3.5 h-3.5 text-[#6D9773]" />
@@ -217,6 +285,79 @@ export function EditProfileModal({
                 </span>
               )}
             </div>
+          </div>
+        )}
+
+        {isPasswordAccount && (
+          <div className="p-3.5 rounded-2xl bg-[#F6F8F6] dark:bg-[#122A21] border border-[#DCE5DE] dark:border-[#1E3D31] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#0C3B2E] dark:text-[#6D9773]" />
+                <div>
+                  <p className="text-xs font-semibold">Keamanan Password Login</p>
+                  <p className="text-[11px] text-[#4A6357] dark:text-[#98B4A6]">
+                    Ubah password untuk login Email/Username tanpa Google.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPasswordSectionOpen((prev) => !prev)}
+                className="px-3 py-1.5 rounded-xl border border-[#DCE5DE] dark:border-[#1E3D31] bg-white dark:bg-[#0D1F18] text-xs font-semibold hover:bg-[#EDF2EE] dark:hover:bg-[#122A21]"
+              >
+                {passwordSectionOpen ? 'Tutup' : 'Ganti Password'}
+              </button>
+            </div>
+            {passwordSectionOpen && (
+              <div className="space-y-2.5 pt-2 border-t border-[#DCE5DE] dark:border-[#1E3D31]">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowPasswords((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#4A6357] dark:text-[#98B4A6] hover:underline"
+                  >
+                    {showPasswords ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    {showPasswords ? 'Sembunyikan' : 'Tampilkan password'}
+                  </button>
+                </div>
+                <input
+                  type={showPasswords ? 'text' : 'password'}
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Password saat ini"
+                  autoComplete="current-password"
+                  className="w-full px-3 py-2 text-xs rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31]"
+                />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type={showPasswords ? 'text' : 'password'}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Password baru (min. 6 karakter)"
+                    autoComplete="new-password"
+                    className="w-full px-3 py-2 text-xs rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31]"
+                  />
+                  <input
+                    type={showPasswords ? 'text' : 'password'}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Ulangi password baru"
+                    autoComplete="new-password"
+                    className="w-full px-3 py-2 text-xs rounded-xl bg-white dark:bg-[#0D1F18] border border-[#DCE5DE] dark:border-[#1E3D31]"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={changingPassword}
+                    onClick={handleUpdatePassword}
+                    className="px-3.5 py-2 rounded-xl bg-[#0C3B2E] dark:bg-[#6D9773] text-white dark:text-[#07130F] text-xs font-semibold disabled:opacity-50"
+                  >
+                    {changingPassword ? 'Memperbarui...' : 'Simpan Password Baru'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
